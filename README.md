@@ -1,124 +1,88 @@
-# Smart Agriculture — unified rebuild + incremental MLOps
+# AI Smart Agriculture
 
-Six project files: `train.py`, `pipeline.py`, `app.py`, `requirements.txt`, `.gitignore`, and this README. Generated datasets, model weights, metrics and MLflow runs appear after running the code.
+Two models with one small application: ResNet18 classifies EuroSAT tiles; a ResNet18 U-Net segments mixed satellite scenes into colored land-cover regions and reports pixel percentages. Eight maintained project files, plus Git/DVC metadata. Data, checkpoints, charts and experiment logs are generated locally.
 
-## 1. Setup (Windows / VS Code)
+## Run on this PC
 
-Use Python 3.11 or 3.12 for best package compatibility. GPU is recommended for training.
-
-```powershell
-py -3.11 -m venv .venv
-.venv\Scripts\python.exe -m pip install --upgrade pip
-.venv\Scripts\python.exe -m pip install -r requirements.txt
-.venv\Scripts\python.exe -c "import torch; print(torch.cuda.is_available())"
-```
-
-If CUDA prints `False` on the RTX 4050, install the CUDA-compatible PyTorch build from https://pytorch.org/get-started/locally/ into **that same environment**, then verify CUDA again. `torch` and `torchvision` wheels initially chosen by `pip` may be CPU-only.
+Open PowerShell in the project directory:
 
 ```powershell
-.venv\Scripts\python.exe train.py --task smoke
-.venv\Scripts\python.exe train.py --task all --class-epochs 20 --seg-epochs 24 --trials 6
 .venv\Scripts\python.exe -m streamlit run app.py
+.venv\Scripts\python.exe -m unittest -v test_project
+.venv\Scripts\python.exe train.py --task smoke
 ```
 
-The first full training run downloads EuroSAT RGB (`timm/eurosat-rgb`), the labeled segmentation dataset (`nikolkoo/SatelliteSegmentation`), and pretrained ResNet18 weights into `data/`. These downloads have **not** been tested live in the development environment. Verify the mask labels against sample images before trusting segmentation results. Files are cached on disk: this is not a zero-download training solution.
+The dashboard supports overlapping tiles, confidence filtering, an uncertainty category, colored masks/overlays, CSV export, model selection and prediction timing logs. It identifies small-sample demonstration checkpoints when selected. Replacing an upload invalidates its previous prediction by content hash.
 
-## 2. Add new labeled data from different sources
+## Fresh installation
 
-Source support: local folders, ZIP archives, Hugging Face datasets, and Kaggle datasets. **New labels must match the existing model's class names**. Unlabeled Sentinel-2 images are for inference; do not treat them as labeled training examples.
-
-**Classification layout:**
-
-```text
-incoming_cls/
-    AnnualCrop/001.png
-    AnnualCrop/002.png
-    Forest/003.png
-    ... other original EuroSAT class names ...
-```
-
-**Segmentation layout:**
-
-```text
-incoming_seg/
-    images/001.png
-    images/002.png
-    masks/001.png
-    masks/002.png
-```
-
-Segmentation masks must be **single-channel integer class-code images**. By default use ESA WorldCover codes (10=trees, 40=cropland, 50=built-up, 80=water etc.). Use `--mask-encoding indexed` *only when the source documentation confirms* 0–11 WorldCover class-index order. RGB color masks are rejected until properly converted. The original baseline segmentation model cannot predict classes absent from its initial class-code vocabulary.
+Use a clean Python 3.13 installation and an isolated environment. Avoid installing into the existing Anaconda base environment, which has conflicting OpenMP libraries.
 
 ```powershell
-.venv\Scripts\python.exe pipeline.py ingest --task classification --source local --path incoming_cls
-.venv\Scripts\python.exe pipeline.py ingest --task segmentation --source local --path incoming_seg
-.venv\Scripts\python.exe pipeline.py ingest --task classification --source local --path additional_labels.zip
-.venv\Scripts\python.exe pipeline.py ingest --task classification --source huggingface --repo YOUR_USERNAME/YOUR_DATASET --split train
-.venv\Scripts\python.exe pipeline.py ingest --task segmentation --source huggingface --repo YOUR_USERNAME/YOUR_DATASET --image-col image --mask-col mask --split train
-.venv\Scripts\python.exe pipeline.py ingest --task classification --source kaggle --slug owner/dataset-name
-.venv\Scripts\python.exe pipeline.py status
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install --upgrade pip
+.venv\Scripts\python.exe -m pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -c "import torch; print(torch.__version__, torch.cuda.is_available())"
 ```
 
-For Kaggle, install/configure your Kaggle credentials if the dataset requires access. The Kaggle archive must have the labeled-folder layout above. `--limit 200` can be added to ingestion commands during testing. Kaggle/HF downloads are cached; duplicate images are detected by SHA256 after PNG normalization. Ingestion rejects corrupted images, mismatched mask dimensions, and unsupported labels and creates `data/curated/manifest.jsonl`.
+The PyTorch wheel includes the CUDA runtime needed for these models; a separate full CUDA development toolkit is unnecessary. A compatible NVIDIA driver is required. See the [official PyTorch installation instructions](https://pytorch.org/get-started/locally/).
 
-**Important:** New images of the same geographic scene should all belong to the same dataset partition. This pipeline provides exact-image deduplication and deterministic image-level splits, **not** guaranteed geographic de-duplication. For a publishable evaluation, add geographic scene IDs and group-aware validation before bulk ingestion.
-
-Do not reingest the original EuroSAT or original segmentation baseline datasets as “new” training data: those already have fixed held-out validation/test splits.
-
-## 3. Incremental updates without starting from scratch
-
-You must train the two original models at least once. Thereafter the update command loads the **active production checkpoint**, trains on *new* labeled examples plus a small replay sample of previous training data, and evaluates **both versions on the same original validation split**. Original test images remain untouched. Checkpoints include the list of curated examples already used for updates.
+## Baseline training
 
 ```powershell
+.venv\Scripts\python.exe train.py --task classification --class-epochs 20 --trials 6
+.venv\Scripts\python.exe train.py --task segmentation --seg-epochs 24 --seg-batch 4
+```
+
+`--quick` runs a small real-data demonstration. It preserves the full original validation/test partitions so later updates use the same evaluation anchors. Quick results cannot substantiate final model quality. All training uses pretrained ImageNet ResNet18 weights, fixed seed 42, saved metrics and checkpoints. Classification also includes 23 engineered features, feature selection, a frozen-feature cross-validation baseline and hyperparameter trials.
+
+Datasets are [EuroSAT RGB](https://huggingface.co/datasets/timm/eurosat-rgb) and [SatelliteSegmentation](https://huggingface.co/datasets/nikolkoo/SatelliteSegmentation). They are downloaded and cached, not streamed with zero local storage. Complete original parquet files placed in `data/downloads/cls_train.parquet`, `cls_validation.parquet`, `cls_test.parquet` and `seg_train.parquet` can be used offline. Do not substitute incomplete downloads. Dataset fingerprints are stored in checkpoints and checked before incremental updates.
+
+## New data and updates
+
+Classification folders must contain named class folders matching the trained classifier, such as `incoming/Forest/a.png`. Segmentation folders must contain `images/a.png` and `masks/a.png`, with aligned, single-channel integer masks. Raw ESA WorldCover codes are accepted; indexed labels require explicit `--mask-encoding indexed` and confirmation of their meaning. Pixel values alone cannot establish a label taxonomy.
+
+```powershell
+.venv\Scripts\python.exe pipeline.py ingest --task classification --source local --path incoming
+.venv\Scripts\python.exe pipeline.py ingest --task segmentation --source local --path incoming.zip
+.venv\Scripts\python.exe pipeline.py ingest --task classification --source huggingface --repo owner/dataset --limit 200
+.venv\Scripts\python.exe pipeline.py ingest --task classification --source kaggle --slug owner/dataset
 .venv\Scripts\python.exe pipeline.py update --task classification --epochs 10 --batch 16 --replay 160
-.venv\Scripts\python.exe pipeline.py update --task segmentation --epochs 10 --batch 4 --replay 80
-```
-
-The candidate is registered with metrics but **is not automatically deployed**. Review the JSON report in `results/` (compare validation scores, especially rare classes). If it's acceptable, deploy it:
-
-```powershell
+.venv\Scripts\python.exe pipeline.py update --task segmentation --epochs 10 --batch 2 --replay 80
 .venv\Scripts\python.exe pipeline.py status
-.venv\Scripts\python.exe pipeline.py promote --task segmentation --version segmentation_YYYYMMDD_HHMMSS.pt
 ```
 
-To roll back, run `promote` again with a previous checkpoint filename from `models/registry.json`. The app sorts the production version first, while retaining access to older versions. `--auto-promote` is available for gated promotion after evaluation, but manual review is preferable. Keep older checkpoints to preserve rollback.
+Limited Hugging Face imports use streaming. Kaggle imports cache their download and may require credentials or accepting dataset terms. Validation rejects invalid image sizes, corrupt files, RGB masks, mismatched dimensions, contradictory labels/masks and empty inputs. Exact normalized-image hashes detect duplicates. Curated records receive immutable image-level train/validation/test assignments.
 
-**Incremental training means checkpoint fine-tuning, not mathematical online-learning guarantees.** Replay reduces forgetting but is not a guarantee. Source drift, label changes, or a new segmentation taxonomy may require full retraining.
+Updates load the active checkpoint, fine-tune with fresh training examples plus old-data replay, and compare old/new models against the same baseline validation set. Curated validation is also compared when present. Test images never enter update optimization. Candidates remain undeployed by default, including when validation does not improve. Each saved candidate contains the curated IDs used for training, parent version and metrics. A candidate always contains weights from an actual update epoch, rather than silently reverting to unchanged parent weights while marking new examples as learned.
 
-## 4. MLOps / versioning
-
-- **GitHub (Git):** version `train.py`, `pipeline.py`, `app.py`, dependencies and documentation.
-- **MLflow:** experiments, hyperparameters, validation metrics, version lineage and candidate update runs; a local `mlruns/` folder is created. View with:
+Review `results/*_update_*.json` before promotion. Promotion and rollback use the same command:
 
 ```powershell
-.venv\Scripts\python.exe -m mlflow ui --backend-store-uri ./mlruns
+.venv\Scripts\python.exe pipeline.py promote --task segmentation --version CHECKPOINT_FILENAME.pt
 ```
 
-- **Local deployment registry:** `models/registry.json` stores timestamped checkpoint versions and production selection; `pipeline.py promote` handles rollback.
-- **DVC:** optional external artifact storage and reproducible dataset snapshots. After initializing Git in your actual repository, install DVC and use:
+`--auto-promote` explicitly enables finite-metric regression gates; manual review remains the default. Keep old checkpoint files. Replay mitigates forgetting but cannot guarantee its prevention. A changed label vocabulary or dataset fingerprint requires a new baseline.
+
+## Tracking and storage
+
+Git/GitHub versions code; the local `models/registry.json` records deployment selection and rollback history. MLflow uses SQLite `mlflow.db`, with real metric and artifact logging. It is experiment tracking, separate from the deployment registry.
 
 ```powershell
-.venv\Scripts\python.exe -m pip install dvc
-.venv\Scripts\python.exe -m dvc init
-.venv\Scripts\python.exe -m dvc add data/curated
-.venv\Scripts\python.exe -m dvc add models
+.venv\Scripts\python.exe -m mlflow ui --backend-store-uri sqlite:///mlflow.db
+.venv\Scripts\python.exe -m dvc add data/downloads models
+.venv\Scripts\python.exe -m dvc push data/downloads.dvc models.dvc
 ```
 
-Configure a real DVC remote (local shared drive, S3, Azure, GDrive plugin, etc.) and run `dvc push`, then commit the resulting `.dvc` metadata to GitHub. DVC cannot share the large datasets or model weights until an accessible remote is configured. If the repo already uses DVC, don't reinitialize it.
+This PC's DVC remote is a local sibling folder, `DVC-artifacts`. Its absolute path is stored only in `.dvc/config.local`. It is a local backup, not off-device storage. Other machines must configure an accessible remote before `dvc pull`. Code, DVC pointers and documentation go to GitHub; credentials, datasets, model weights and MLflow databases do not.
 
-The Streamlit dashboard offers uploaded-image classification, segmentation with distinct colors, pixel percentages, overlay/mask/CSV export, and local inference timing logs.
+## Evidence and limitations
 
-## 5. Milestone coverage and limits
+See `VALIDATION.md` for the actual commands, results and remaining gaps from this setup. Never infer test success or trained-model quality from feature descriptions alone.
 
-- **M1:** baseline dataset loading, image preprocessing and EDA.
-- **M2:** engineered feature analysis and frozen ResNet18-feature cross-validation.
-- **M3:** pretrained ResNet18 classification and ResNet18 U-Net segmentation, hyperparameter trials, label smoothing, early stopping, validation and test metrics.
-- **M4:** local web application, mixed-land predictions, versioning, monitoring and incremental update workflow.
+The segmentation dataset contains 790 Norway tiles with raw ESA codes and severe class imbalance. All 790 image/mask dimensions were checked; no mismatches were found. There are only 49 snow/ice pixels and 1,626 shrubland pixels across the entire source. Rare-class performance and transfer to Egyptian land require more representative labeled data.
 
-**Not yet demonstrated:** complete live training on the external datasets, per-location geographic holdouts, geo-referenced Egypt map visualization, an end-to-end DVC remote, or automated CI deployment. The saved checkpoints and metrics need to be generated on your actual machine before claiming model quality.
+Baseline partitions are deterministic image-level splits, not geographic holdouts. Do not reimport the baseline through another source as new training data; cross-source scene duplicates and neighboring geographic tiles can leak across evaluation boundaries. Exact-image deduplication does not establish geographic independence. Source revisions/fingerprints can also change and must be reviewed.
 
-**Land-cover segmentation is not soil/farming-suitability prediction.** Pixel percentages approximate area only when the uploaded image has uniform ground sampling resolution. Predictions on unseen sensors, different seasons and significantly different image scales require external validation.
-
-## 6. Continue in ChatGPT Work
-
-Open **ChatGPT Work mode** in the desktop app, provide this ZIP and the exact local project folder or GitHub repository URL, and ask Work to: inspect the existing repository, extract/merge these six files, install dependencies on the available computer, run `train.py --task smoke`, run the ingestion and training pipeline with CUDA, inspect actual segmentation masks and outputs, configure MLflow/DVC storage, commit code-only files, and push changes to the correct GitHub branch. Explicitly request approval before overwriting or replacing existing project files, model weights or repository history.
+Land-cover segmentation does not predict soil quality or cultivation suitability. Percentages represent image-pixel shares. Hectare estimates assume a uniform, correct ground resolution; sensor, season, scale and region shifts need external validation. No claim of geographic generalization, production readiness, or completed milestone acceptance is made.

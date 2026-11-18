@@ -10,3 +10,8 @@ mlruns/
 *.pt
 *.pth
 .env
+
+mlflow.db*
+mlartifacts/
+.cache/
+*.log

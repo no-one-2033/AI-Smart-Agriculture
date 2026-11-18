@@ -24,6 +24,10 @@ MODELS = ROOT / 'models'
 RESULTS = ROOT / 'results'
 DATA = ROOT / 'data'
 os.environ.setdefault('TORCH_HOME', str(DATA / 'torch'))
+os.environ.setdefault('HF_HOME', str(DATA / 'hf_cache'))
+os.environ.setdefault('HF_HUB_DISABLE_XET', '1')
+os.environ.setdefault('MPLBACKEND', 'Agg')
+os.environ.setdefault('MPLCONFIGDIR', str(DATA / 'matplotlib'))
 SEED = 42
 SIZE = 256
 MEAN = (0.485, 0.456, 0.406)
@@ -47,7 +51,7 @@ ESA = {
 
 
 def stamp():
-    return datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')
+    return datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_%f')
 
 
 def seed_all(seed=SEED):
@@ -75,11 +79,22 @@ def save_rows(path, rows):
         writer.writerows(rows)
 
 
-def record_checkpoint(kind, model, meta, score):
+
+def configure_tracking(kind):
+    import mlflow
+    mlflow.set_tracking_uri('sqlite:///' + (ROOT / 'mlflow.db').as_posix())
+    name = f'smart-agriculture-{kind}'
+    if mlflow.get_experiment_by_name(name) is None:
+        mlflow.create_experiment(name, artifact_location=(ROOT / 'mlartifacts' / kind).as_uri())
+    mlflow.set_experiment(name)
+    return mlflow
+
+
+def record_checkpoint(kind, model, meta, score, deploy=True):
     MODELS.mkdir(exist_ok=True)
     name = f'{kind}_{stamp()}.pt'
     target = MODELS / name
-    torch.save({'model': model.cpu().state_dict(), 'meta': meta}, target)
+    torch.save({'model': {k: v.detach().cpu() for k, v in model.state_dict().items()}, 'meta': meta}, target)
     reg_path = MODELS / 'registry.json'
     registry = json.loads(reg_path.read_text(encoding='utf-8')) if reg_path.exists() else {}
     registry.setdefault(kind, []).append({
@@ -87,19 +102,24 @@ def record_checkpoint(kind, model, meta, score):
         'score': round(float(score), 5), 'metric': 'macro_f1' if kind == 'classification' else 'mean_iou',
         'dataset': meta.get('source')
     })
-    registry.setdefault('production', {}).setdefault(kind, name)
-    reg_path.write_text(json.dumps(registry, indent=2), encoding='utf-8')
+    if deploy:
+        registry.setdefault('production', {}).setdefault(kind, name)
+    tmp = reg_path.with_suffix('.json.tmp')
+    tmp.write_text(json.dumps(registry, indent=2), encoding='utf-8')
+    os.replace(tmp, reg_path)
     print('Saved:', target)
     try:
+        if not deploy:
+            return target
         import mlflow
-        mlflow.set_tracking_uri((ROOT / 'mlruns').as_uri())
-        mlflow.set_experiment(f'smart-agriculture-{kind}')
+        mlflow = configure_tracking(kind)
         with mlflow.start_run(run_name=f'initial_{kind}_{stamp()}'):
             mlflow.log_param('source', str(meta.get('source', 'unknown')))
             mlflow.log_param('architecture', str(meta.get('arch', kind)))
             mlflow.log_param('checkpoint', name)
             mlflow.log_metric('best_validation_score', float(score))
             mlflow.set_tag('role', 'baseline_training')
+            mlflow.log_artifact(str(target), artifact_path='model')
     except ImportError:
         print('Install MLflow for experiment tracking')
     return target
@@ -247,7 +267,11 @@ def evaluate_classifier(model, loader, device):
 def get_classification_data():
     from datasets import load_dataset, concatenate_datasets
     print('Loading EuroSAT online:', SOURCE_CLS)
-    d = load_dataset(SOURCE_CLS, cache_dir=str(DATA / 'huggingface'))
+    local = {k: str(DATA / 'downloads' / f'cls_{k}.parquet') for k in ('train', 'validation', 'test')}
+    if all(Path(v).is_file() and Path(v).stat().st_size > 0 for v in local.values()):
+        d = load_dataset('parquet', data_files=local, cache_dir=str(DATA / 'huggingface'))
+    else:
+        d = load_dataset(SOURCE_CLS, cache_dir=str(DATA / 'huggingface'))
     combined = concatenate_datasets([d[k] for k in ('train', 'validation', 'test') if k in d])
     classes = list(combined.features['label'].names)
     labels = np.asarray(combined['label'])
@@ -463,8 +487,10 @@ def train_classifier(args):
     feature_analysis(data, labels, splits, args.quick)
     baseline_cv(data, labels, splits, device, args.batch, args.quick)
     if args.quick:
-        rng = np.random.default_rng(SEED)
-        splits = {k: rng.choice(v, min(len(v), 48), replace=False) for k, v in splits.items()}
+        # Keep the original anchor validation/test partitions for future updates.
+        pool = splits['train']
+        _, small = train_test_split(pool, test_size=100, random_state=SEED, stratify=labels[pool])
+        splits = {**splits, 'train': small}
     val_loader = dl(ClassificationData(data, splits['val']), args.batch, False)
     trials = [{'lr': 3e-4, 'wd': 1e-4, 'dropout': 0.3}]
     rng = np.random.default_rng(SEED)
@@ -505,18 +531,18 @@ def train_classifier(args):
     }, indent=2), encoding='utf-8')
     meta = {'task': 'classification', 'arch': 'resnet18', 'class_names': classes,
             'image_size': 128, 'mean': MEAN, 'std': STD, 'dropout': winning['dropout'],
-            'source': SOURCE_CLS, 'split_seed': SEED, 'test_accuracy': test_score['accuracy'],
+            'source': SOURCE_CLS, 'dataset_fingerprint': data._fingerprint, 'quick_run': bool(args.quick), 'split_seed': SEED, 'test_accuracy': test_score['accuracy'],
             'test_macro_f1': test_score['macro_f1'], 'best_parameters': winning}
     record_checkpoint('classification', model, meta, best)
     return test_score
 
 
-def detect_mask_mapping(values):
+def detect_mask_mapping(values, encoding='raw'):
     found = set(map(int, values))
     standard = set(ESA)
-    if found <= standard:
+    if encoding == 'raw' and found <= standard:
         return {v: v for v in found}, 'ESA WorldCover raw codes'
-    if found <= set(range(12)):
+    if encoding == 'indexed' and found <= set(range(12)):
         ordered = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100]
         return {v: ordered[v] for v in found}, 'index-encoded ESA order (check label semantics)'
     raise ValueError(f'Unrecognized mask pixel values {sorted(found)}. Check the dataset label encoding.')
@@ -561,13 +587,14 @@ class SegmentationData(Dataset):
 def get_segmentation_data(quick=False):
     from datasets import load_dataset
     print('Loading paired satellite images + masks online:', SOURCE_SEG)
-    ds = load_dataset(SOURCE_SEG, split='train', cache_dir=str(DATA / 'huggingface'))
+    local = DATA / 'downloads' / 'seg_train.parquet'
+    ds = load_dataset('parquet', data_files={'train': str(local)}, split='train', cache_dir=str(DATA / 'huggingface')) if local.is_file() and local.stat().st_size > 0 else load_dataset(SOURCE_SEG, split='train', cache_dir=str(DATA / 'huggingface'))
     if quick:
-        ds = ds.select(range(min(len(ds), 30)))
+        pass  # Preserve stable splits and vocabulary; subset only training below.
     observed = set()
     for r in ds:
         observed.update(map(int, np.unique(np.asarray(r['mask']))))
-    mapping, encoding = detect_mask_mapping(observed)
+    mapping, encoding = detect_mask_mapping(observed, 'raw')
     class_codes = sorted(set(mapping.values()) - {0})
     if len(class_codes) < 2:
         raise RuntimeError('Too few labeled classes in segmentation dataset.')
@@ -634,6 +661,8 @@ def train_segmenter(args):
     RESULTS.mkdir(exist_ok=True)
     device = device_name()
     ds, split, mapping, codes, encoding = get_segmentation_data(args.quick)
+    if args.quick:
+        split = {**split, 'train': split['train'][:24]}
     loaders = {k: dl(SegmentationData(ds, v, mapping, codes, train=k == 'train'),
                      2 if args.quick else args.seg_batch, k == 'train') for k, v in split.items()}
     model = ResNet18UNet(len(codes), pretrained=True)
@@ -650,7 +679,7 @@ def train_segmenter(args):
     meta = {'task': 'segmentation', 'arch': 'resnet18_unet', 'class_codes': codes,
             'class_names': [ESA[c][0] for c in codes], 'encoding': encoding,
             'image_size': SIZE, 'mean': MEAN, 'std': STD, 'source': SOURCE_SEG,
-            'split_seed': SEED, 'test_miou': score['mean_iou'], 'test_macro_f1': score['macro_f1']}
+            'dataset_fingerprint': ds._fingerprint, 'quick_run': bool(args.quick), 'split_seed': SEED, 'test_miou': score['mean_iou'], 'test_macro_f1': score['macro_f1']}
     record_checkpoint('segmentation', model, meta, best)
     return score
 
@@ -691,6 +720,9 @@ def tile_starts(length, tile, step):
 
 @torch.inference_mode()
 def segment_large(model, image, device='cpu', tile=SIZE, overlap=64, batch_size=6):
+    if tile < 32 or not 0 <= overlap < tile or batch_size < 1:
+        raise ValueError('Require tile >= 32, 0 <= overlap < tile, batch_size >= 1')
+    model.eval()
     original = np.asarray(image.convert('RGB'), dtype=np.uint8)
     h, w = original.shape[:2]
     ph, pw = max(0, tile - h), max(0, tile - w)
@@ -731,6 +763,7 @@ def render_overlay(image, mask, codes, confidence=None, threshold=0, alpha=0.60)
     overlay = base.copy()
     overlay[use] = (1 - alpha) * base[use] + alpha * rgb_mask[use]
     result = Image.fromarray(np.uint8(np.clip(overlay, 0, 255)))
+    rgb_mask[~use] = (116, 123, 137)
     color_only = Image.fromarray(np.uint8(rgb_mask))
     return result, color_only, use
 

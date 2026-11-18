@@ -1,0 +1,6 @@
+outs:
+- md5: 86086dd1c9c2b79b7ef18bdd0b059a04.dir
+  size: 185696154
+  nfiles: 4
+  hash: md5
+  path: downloads

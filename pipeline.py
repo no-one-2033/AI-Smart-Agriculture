@@ -128,6 +128,8 @@ def ingest_items(items, kind, source, mask_encoding='raw', max_items=0):
             _, meta = t.build_from_checkpoint(t.MODELS / active('classification'))
             allowed = set(meta['class_names'])
         except RuntimeError:
+            if read_registry().get('classification'):
+                raise
             allowed = None
     else:
         allowed = None
@@ -142,6 +144,10 @@ def ingest_items(items, kind, source, mask_encoding='raw', max_items=0):
                 former = known[unique]
                 if kind == 'classification' and item['label'] != former['label']:
                     raise ValueError('Image already exists with a contradictory label')
+                if kind == 'segmentation':
+                    incoming_mask, incoming_size = normalized_mask(item['mask'], mask_encoding)
+                    if incoming_size != dims or incoming_mask != (t.ROOT / former['mask']).read_bytes():
+                        raise ValueError('Image already exists with a contradictory mask')
                 skipped += 1
                 continue
             entry = {'id': unique, 'task': kind, 'source': source, 'added_utc': utc(),
@@ -172,6 +178,8 @@ def ingest_items(items, kind, source, mask_encoding='raw', max_items=0):
             new += 1
         except Exception as exc:
             errors.append({'item': ix, 'error': str(exc)})
+    if not new and not skipped and not errors:
+        raise ValueError('No labeled samples found; check image/mask folder layout')
     save_manifest(rows)
     t.RESULTS.mkdir(exist_ok=True)
     report = {'source': source, 'task': kind, 'added': new, 'duplicates': skipped, 'rejected': len(errors),
@@ -191,11 +199,15 @@ def _split(digest):
 
 def safe_extract(archive, destination):
     with zipfile.ZipFile(archive) as z:
+        root = Path(destination).resolve()
+        if len(z.infolist()) > 100000:
+            raise ValueError('Too many ZIP entries')
         for entry in z.infolist():
             name = Path(entry.filename)
             if entry.is_dir():
                 continue
-            if name.is_absolute() or '..' in name.parts or entry.file_size > 512 * 1024**2:
+            resolved = (root / name).resolve()
+            if name.is_absolute() or name.drive or not resolved.is_relative_to(root) or '..' in name.parts or entry.file_size > 512 * 1024**2:
                 raise ValueError(f'Unsafe ZIP file: {entry.filename}')
             if entry.file_size > 0 and entry.compress_size and entry.file_size > 500 * entry.compress_size:
                 raise ValueError('ZIP expansion ratio is suspicious')
@@ -222,9 +234,11 @@ def local_items(folder, kind):
                 if not p.is_file() or p.suffix.lower() not in VALID_FORMATS:
                     continue
                 targets = [masks_dir / f'{p.stem}.png', masks_dir / p.name]
+                targets.insert(0, masks_dir / p.relative_to(images_dir).with_suffix('.png'))
                 mask = next((m for m in targets if m.exists()), None)
-                if mask:
-                    yield {'image': p, 'mask': mask}
+                if mask is None:
+                    raise ValueError(f'Missing mask for {p}')
+                yield {'image': p, 'mask': mask}
 
 
 def ingest_local(path, kind, mask_encoding='raw', max_items=0):
@@ -244,7 +258,7 @@ def ingest_hf(repo, split, kind, image_col, label_col, mask_col, mask_encoding, 
         raise ValueError('EuroSAT is already the baseline dataset. Do not reingest it as new training data.')
     if kind == 'segmentation' and repo == t.SOURCE_SEG:
         raise ValueError('The original segmentation dataset is already used for evaluation. Do not reingest it as new training data.')
-    dataset = load_dataset(repo, split=split, cache_dir=str(t.DATA / 'huggingface'))
+    dataset = load_dataset(repo, split=split, cache_dir=str(t.DATA / 'huggingface'), streaming=bool(limit))
     if kind == 'classification':
         label_feature = dataset.features.get(label_col)
         names = getattr(label_feature, 'names', None)
@@ -264,7 +278,7 @@ def ingest_hf(repo, split, kind, image_col, label_col, mask_col, mask_encoding, 
 def ingest_kaggle(slug, kind, mask_encoding, limit):
     import kagglehub
     location = kagglehub.dataset_download(slug)
-    return ingest_local(location, kind, mask_encoding, limit)
+    return ingest_items(local_items(location, kind), kind, f'kaggle:{slug}', mask_encoding, limit)
 
 
 class CuratedClassification(Dataset):
@@ -323,8 +337,7 @@ def run_mlflow(kind, old_file, new_file, config, old_score, new_score, new_val_s
     except ImportError:
         print('MLflow not installed; install dependencies to enable run tracking')
         return
-    mlflow.set_tracking_uri((t.ROOT / 'mlruns').as_uri())
-    mlflow.set_experiment(f'smart-agriculture-{kind}')
+    mlflow = t.configure_tracking(kind)
     with mlflow.start_run(run_name=f'update_{kind}_{int(time.time())}'):
         mlflow.log_params({k: v for k, v in config.items() if isinstance(v, (str, float, int, bool))})
         mlflow.log_param('base_version', old_file)
@@ -336,6 +349,8 @@ def run_mlflow(kind, old_file, new_file, config, old_score, new_score, new_val_s
 
 
 def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min_new, auto_promote):
+    if epochs < 1 or batch < 1 or replay_count < 0 or patience < 1 or min_new < 1 or tolerance < 0:
+        raise ValueError('Invalid update configuration')
     t.seed_all()
     device = t.device_name()
     old_file = active(kind)
@@ -354,6 +369,8 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
     new_val = [r for r in records if r['split'] == 'val']
     if kind == 'classification':
         original, labels, split, classes = t.get_classification_data()
+        if meta.get('dataset_fingerprint') and meta['dataset_fingerprint'] != original._fingerprint:
+            raise RuntimeError('Baseline dataset changed; evaluate a new baseline before updating')
         if classes != meta['class_names']:
             raise RuntimeError('Original dataset class vocabulary changed')
         replay = t.ClassificationData(original, choose_replay(split['train'], max(0, replay_count - len(previous)), t.SEED), train=True)
@@ -366,8 +383,15 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
         score_key = 'macro_f1'
     else:
         original, split, mapping, codes, _ = t.get_segmentation_data()
+        if meta.get('dataset_fingerprint') and meta['dataset_fingerprint'] != original._fingerprint:
+            raise RuntimeError('Baseline dataset changed; evaluate a new baseline before updating')
         if list(codes) != list(meta['class_codes']):
             raise RuntimeError('Segmentation class vocabulary changed')
+        for row in fresh + previous + new_val:
+            with Image.open(t.ROOT / row['mask']) as mask:
+                unknown = set(map(int, np.unique(np.asarray(mask)))) - set(codes) - {0}
+            if unknown:
+                raise ValueError(f'Mask classes absent from baseline vocabulary: {sorted(unknown)}')
         replay = t.SegmentationData(original, choose_replay(split['train'], max(0, replay_count - len(previous)), t.SEED), mapping, codes, train=True)
         validation = t.SegmentationData(original, split['val'], mapping, codes, train=False)
         custom_train = CuratedSegmentation(fresh, codes)
@@ -387,7 +411,7 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
     candidate.train()
     optimizer = torch.optim.AdamW(candidate.parameters(), lr=lr, weight_decay=1e-4)
     scaler = t.new_scaler(device.type == 'cuda')
-    best_val = score_before
+    best_val = -float('inf')
     best_weights = {k: v.detach().cpu().clone() for k, v in candidate.state_dict().items()}
     history = []
     stale = 0
@@ -407,7 +431,7 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
     score_after = evaluation(candidate, val_loader)
     new_score = evaluation(candidate, t.dl(custom_val, batch, False)) if custom_val else None
     previous_new_score = evaluation(old_model, t.dl(custom_val, batch, False)) if custom_val else None
-    approved = (score_after + tolerance >= score_before) and (
+    approved = math.isfinite(score_before) and math.isfinite(score_after) and (score_after + tolerance >= score_before) and (
         new_score is None or previous_new_score is None or new_score + tolerance >= previous_new_score)
     candidate_meta = dict(meta)
     candidate_meta.update({'updated_from': old_file, 'update_utc': utc(),
@@ -415,7 +439,7 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
                            'anchor_validation_score': float(score_after), 'new_validation_score': new_score,
                            'source': f'{meta.get("source", "unknown")} + curated'})
     # Candidate is always kept; promotion is gated and explicit unless --auto-promote is supplied.
-    path = t.record_checkpoint(kind, candidate, candidate_meta, score_after)
+    path = t.record_checkpoint(kind, candidate, candidate_meta, score_after, deploy=False)
     t.RESULTS.mkdir(parents=True, exist_ok=True)
     t.save_rows(t.RESULTS / f'{kind}_update_history.csv', history)
     report = {'task': kind, 'parent': old_file, 'candidate': path.name, 'new_train_records': len(fresh),

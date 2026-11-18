@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import io
 import json
 import time
@@ -42,6 +43,8 @@ def get_model(entry):
     path = MODELS / entry['file']
     dev = 'cuda' if torch.cuda.is_available() else 'cpu'
     model, meta = load_model(str(path), path.stat().st_mtime, dev)
+    if meta.get('quick_run'):
+        st.warning('This is a small-sample training demonstration. Its predictions are not validated for practical use.')
     return model, meta, torch.device(dev)
 
 
@@ -99,7 +102,7 @@ with t1:
                     st.session_state['seg_result'] = {
                         'original': image, 'mask': mask, 'conf': confidences,
                         'meta': meta, 'file': entry['file'], 'duration': elapsed,
-                        'input_token': (uploader.name, len(uploader.getvalue()))
+                        'input_token': hashlib.sha256(uploader.getvalue()).hexdigest()
                     }
                     preview = percentages(mask, meta['class_codes'], confidences >= threshold)
                     log_event({'kind': 'segmentation', 'model_version': entry['file'], 'width': image.width,
@@ -107,16 +110,16 @@ with t1:
                                'mean_confidence': round(float(confidences.mean()), 4),
                                'distribution': {r['land_type']: r['percentage'] for r in preview}})
                 result = st.session_state.get('seg_result')
-                if result and result['file'] == entry['file'] and result['input_token'] == (uploader.name, len(uploader.getvalue())):
+                if result and result['file'] == entry['file'] and result['input_token'] == hashlib.sha256(uploader.getvalue()).hexdigest():
                     source = result['original']
                     overlay, color_mask, valid = render_overlay(source, result['mask'], result['meta']['class_codes'],
                                                                result['conf'], threshold, alpha)
                     values = percentages(result['mask'], result['meta']['class_codes'], valid)
                     a, b = st.columns(2)
                     with a:
-                        st.image(overlay, caption='Color overlay', use_container_width=True)
+                        st.image(overlay, caption='Color overlay', width='stretch')
                     with b:
-                        st.image(color_mask, caption='Predicted land-type mask', use_container_width=True)
+                        st.image(color_mask, caption='Predicted land-type mask', width='stretch')
                     major = next((v for v in values if v['land_type'] != 'Uncertain'), None)
                     crop = sum(v['percentage'] for v in values if v['land_type'] == 'Cropland')
                     c1, c2, c3 = st.columns(3)
@@ -125,15 +128,15 @@ with t1:
                     c3.metric('Analysis time', f"{result['duration']} s")
                     st.plotly_chart(px.bar(pd.DataFrame(values), x='land_type', y='percentage',
                                            color='land_type', color_discrete_map={r['land_type']: r['color'] for r in values},
-                                           text='percentage'), use_container_width=True)
+                                           text='percentage'), width='stretch')
                     if gsd > 0:
                         original_pixels = original_size[0] * original_size[1]
                         hectare_total = original_pixels * (gsd ** 2) / 10000
                         area_rows = [{**r, 'estimated_hectares': round(hectare_total * r['pixels'] / result['mask'].size, 3)} for r in values]
                         st.metric('Total image coverage (assuming uniform GSD)', f'{hectare_total:,.2f} ha')
-                        st.dataframe(pd.DataFrame(area_rows), hide_index=True, use_container_width=True)
+                        st.dataframe(pd.DataFrame(area_rows), hide_index=True, width='stretch')
                     else:
-                        st.dataframe(pd.DataFrame(values), hide_index=True, use_container_width=True)
+                        st.dataframe(pd.DataFrame(values), hide_index=True, width='stretch')
                     st.download_button('Download colored overlay', to_png(overlay), 'land_overlay.png', 'image/png')
                     st.download_button('Download predicted mask', to_png(color_mask), 'land_mask.png', 'image/png')
                     st.download_button('Download percentages CSV', stat_csv(values), 'land_percentages.csv', 'text/csv')
@@ -155,7 +158,7 @@ with t2:
                 image = ImageOps.exif_transpose(Image.open(io.BytesIO(uploader.getvalue()))).convert('RGB')
                 a, b = st.columns([1, 2])
                 with a:
-                    st.image(image, use_container_width=True)
+                    st.image(image, width='stretch')
                 with b:
                     if st.button('Classify tile', type='primary'):
                         model, meta, device = get_model(entry)
@@ -165,17 +168,17 @@ with t2:
                         order = np.argsort(-probs)
                         st.session_state['cls_result'] = (entry['file'], [
                             {'class': meta['class_names'][int(i)], 'probability': float(probs[i])}
-                            for i in order], sec)
+                            for i in order], sec, hashlib.sha256(uploader.getvalue()).hexdigest())
                         log_event({'kind': 'classification', 'model_version': entry['file'],
                                    'width': image.width, 'height': image.height, 'seconds': sec,
                                    'top_class': meta['class_names'][int(order[0])],
                                    'confidence': round(float(probs[order[0]]), 4)})
                     result = st.session_state.get('cls_result')
-                    if result and result[0] == entry['file']:
+                    if result and result[0] == entry['file'] and result[3] == hashlib.sha256(uploader.getvalue()).hexdigest():
                         rows = result[1]
                         st.metric('Predicted class', rows[0]['class'])
                         st.metric('Model confidence', f"{rows[0]['probability']*100:.1f}%")
-                        st.dataframe(pd.DataFrame(rows[:5]), use_container_width=True, hide_index=True)
+                        st.dataframe(pd.DataFrame(rows[:5]), width='stretch', hide_index=True)
             except Exception as exc:
                 st.error(f'Unable to classify tile: {exc}')
 
@@ -187,7 +190,7 @@ with t3:
     for label, entries in [('Segmentation', seg_options), ('Classification', cls_options)]:
         st.write(f'**{label}**')
         if entries:
-            st.dataframe(pd.DataFrame(entries), hide_index=True, use_container_width=True)
+            st.dataframe(pd.DataFrame(entries), hide_index=True, width='stretch')
         else:
             st.write('Not trained yet')
     st.subheader('Prediction monitoring')
@@ -203,7 +206,7 @@ with t3:
             frame = pd.DataFrame(records)
             st.metric('Requests logged locally', len(frame))
             st.metric('Average response time', f"{frame['seconds'].mean():.2f} s")
-            st.dataframe(frame.tail(25).iloc[::-1], use_container_width=True, hide_index=True)
+            st.dataframe(frame.tail(25).iloc[::-1], width='stretch', hide_index=True)
             st.download_button('Download prediction log', log.read_bytes(), 'predictions.jsonl', 'application/json')
     else:
         st.write('No predictions yet.')
