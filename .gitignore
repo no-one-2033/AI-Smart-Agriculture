@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+data/*
+!data/*.dvc
+models/
+results/
+mlruns/
+*.pt
+*.pth
+.env
