@@ -117,6 +117,7 @@ def record_checkpoint(kind, model, meta, score, deploy=True):
             mlflow.log_param('source', str(meta.get('source', 'unknown')))
             mlflow.log_param('architecture', str(meta.get('arch', kind)))
             mlflow.log_param('checkpoint', name)
+            mlflow.log_params(meta.get('training_config', {}))
             mlflow.log_metric('best_validation_score', float(score))
             mlflow.set_tag('role', 'baseline_training')
             mlflow.log_artifact(str(target), artifact_path='model')
@@ -532,7 +533,8 @@ def train_classifier(args):
     meta = {'task': 'classification', 'arch': 'resnet18', 'class_names': classes,
             'image_size': 128, 'mean': MEAN, 'std': STD, 'dropout': winning['dropout'],
             'source': SOURCE_CLS, 'dataset_fingerprint': data._fingerprint, 'quick_run': bool(args.quick), 'split_seed': SEED, 'test_accuracy': test_score['accuracy'],
-            'test_macro_f1': test_score['macro_f1'], 'best_parameters': winning}
+            'test_macro_f1': test_score['macro_f1'], 'best_parameters': winning,
+            'training_config': {'epochs_requested': 2 if args.quick else args.class_epochs, 'batch': args.batch, 'lr': winning['lr'] * 0.25, 'train_samples': len(splits['train']), 'quick': bool(args.quick)}}
     record_checkpoint('classification', model, meta, best)
     return test_score
 
@@ -679,7 +681,8 @@ def train_segmenter(args):
     meta = {'task': 'segmentation', 'arch': 'resnet18_unet', 'class_codes': codes,
             'class_names': [ESA[c][0] for c in codes], 'encoding': encoding,
             'image_size': SIZE, 'mean': MEAN, 'std': STD, 'source': SOURCE_SEG,
-            'dataset_fingerprint': ds._fingerprint, 'quick_run': bool(args.quick), 'split_seed': SEED, 'test_miou': score['mean_iou'], 'test_macro_f1': score['macro_f1']}
+            'dataset_fingerprint': ds._fingerprint, 'quick_run': bool(args.quick), 'split_seed': SEED, 'test_miou': score['mean_iou'], 'test_macro_f1': score['macro_f1'],
+            'training_config': {'epochs_requested': 1 if args.quick else args.seg_epochs, 'batch': 2 if args.quick else args.seg_batch, 'lr': args.seg_lr, 'train_samples': len(split['train']), 'quick': bool(args.quick)}}
     record_checkpoint('segmentation', model, meta, best)
     return score
 

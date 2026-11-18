@@ -48,7 +48,7 @@ class ProjectTests(unittest.TestCase):
 
     def test_bad_masks_and_dimensions(self):
         for mask in [Image.new('RGB', self.image.size), Image.new('L', (32, 32), 10),
-                     Image.new('L', self.image.size, 250)]:
+                     Image.new('L', self.image.size, 250), Image.new('L', self.image.size, 0)]:
             with self.assertRaises(ValueError):
                 p.ingest_items([{'image': self.image, 'mask': mask}], 'segmentation', 'fixture')
 

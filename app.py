@@ -120,7 +120,7 @@ with t1:
                         st.image(overlay, caption='Color overlay', width='stretch')
                     with b:
                         st.image(color_mask, caption='Predicted land-type mask', width='stretch')
-                    major = next((v for v in values if v['land_type'] != 'Uncertain'), None)
+                    major = next((v for v in values if v['land_type'] != 'Uncertain' and v['pixels'] > 0), None)
                     crop = sum(v['percentage'] for v in values if v['land_type'] == 'Cropland')
                     c1, c2, c3 = st.columns(3)
                     c1.metric('Largest land type', major['land_type'] if major else 'Unknown')

@@ -1,6 +1,6 @@
 # Validation performed on 18 November 2026
 
-Machine: Windows, NVIDIA GeForce RTX 4050 Laptop GPU, 6 GiB VRAM. Original default Anaconda PyTorch was CPU-only and failed with a duplicate OpenMP runtime. A clean project environment is being configured separately; the base installation is unchanged.
+Machine: Windows, NVIDIA GeForce RTX 4050 Laptop GPU, 6 GiB VRAM. Original default Anaconda PyTorch was CPU-only and failed with a duplicate OpenMP runtime. A clean project environment was configured separately; the base installation is unchanged.
 
 ## Completed checks
 
@@ -16,9 +16,30 @@ Machine: Windows, NVIDIA GeForce RTX 4050 Laptop GPU, 6 GiB VRAM. Original defau
 
 Classifier `--quick --trials 1 --batch 32`, CPU: 100 training images, one trial epoch and two fine-tuning epochs. Test set was the full held-out 4,050 images. Accuracy **0.38716049**, macro-F1 **0.30371759**, best validation macro-F1 **0.30829020**. This is a small-sample pipeline demonstration and is not suitable for practical decisions.
 
-## Remaining work during setup
+## Final CUDA validation and full-data training
 
-CUDA environment validation, real segmentation training, a larger classifier run, live source adapter downloads and final checkpoint storage are in progress. No pass or model-quality claim is made for them here.
+PyTorch **2.11.0+cu128**, CUDA runtime **12.8**, NVIDIA GeForce RTX 4050 Laptop GPU. The downloaded wheel matched its SHA-256 in the official PyTorch package index. An actual CUDA forward/backward calculation passed. In the clean project `.venv`, all **13 regression tests passed**, the model smoke test passed, `pip check` reported no broken requirements, the three-tab Streamlit application check passed, and the relocated MLflow artifact was read back successfully.
+
+Both models completed **three epochs on their full training partitions** using CUDA, in addition to the classifier's one-epoch tuning pass. This is preliminary training, not a completed hyperparameter or convergence study.
+
+| Held-out measurement | Result |
+|---|---:|
+| Classification test accuracy (4,050 images) | 0.983951 |
+| Classification test macro-F1 | 0.983256 |
+| Classification best validation macro-F1 | 0.981720 |
+| Segmentation test mean IoU (119 images) | 0.312944 |
+| Segmentation test macro-F1 | 0.373708 |
+| Segmentation test pixel accuracy | 0.882932 |
+
+The classifier's latest checkpoint was selected locally after its validation score exceeded the initial demonstration model. Actual promotion, rollback to the previous real checkpoint, and reselection of the improved checkpoint all passed. This is local model selection, not publication of a production service.
+
+Live Hugging Face ingestion (`nielsr/eurosat-demo`) imported five images, with zero rejected. Live Kaggle ingestion (`waseemalastal/eurosat-rgb-dataset`) imported five images, with zero rejected. Both ran in isolated validation directories. A separate Kaggle download (`ryanholbrook/eurosat`) contained TFRecords and was correctly rejected as an unsupported layout. Source adapters accept the documented image/mask folder format; arbitrary dataset formats are not automatically converted.
+
+The trained segmentation checkpoint produced masks, color overlays and percentage CSVs on three held-out satellite images. Outputs were visually inspected against ground truth. A 512-by-256 stress-test mosaic of two held-out tiles also passed overlapping tiling with the real trained network; it is not a geographically continuous scene. For the first example, predicted shares were 74.17% water, 23.04% trees, 2.24% grassland, 0.27% built-up and 0.28% uncertain.
+
+Segmentation remains limited: mean IoU is only 0.313, and rare classes have little training support. Useful-looking overlays do not establish reliable cropland or rare-class measurement. More representative labeled scenes and longer, evaluated training are needed.
+
+Model checkpoints, dataset pointers, parent metadata and the local deployment registry are retained. MLflow metrics/artifacts are under the project, and DVC snapshots datasets/models to the local sibling backup folder. No off-device storage has been configured.
 
 ## Practical limits
 

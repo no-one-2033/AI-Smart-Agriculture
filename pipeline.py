@@ -114,6 +114,8 @@ def normalized_mask(obj, mask_encoding):
         elif not codes.issubset(set(t.ESA)):
             raise ValueError(f'Unknown ESA WorldCover codes: {codes}. Specify --mask-encoding indexed only if known to be correct.')
         result = io.BytesIO()
+        if not set(map(int, np.unique(pixels))) - {0}:
+            raise ValueError('Mask contains no labeled land-cover pixels')
         Image.fromarray(pixels.astype('uint8')).save(result, format='PNG')
         return result.getvalue(), (pixels.shape[1], pixels.shape[0])
 
