@@ -1,6 +1,6 @@
 # AI Smart Agriculture
 
-Two models with one small application: ResNet18 classifies EuroSAT tiles; a ResNet18 U-Net segments mixed satellite scenes into colored land-cover regions and reports pixel percentages. Eight maintained project files, plus Git/DVC metadata. Data, checkpoints, charts and experiment logs are generated locally.
+Two models with one small application: ResNet18 classifies EuroSAT tiles; a ResNet18 U-Net segments mixed satellite scenes into colored land-cover regions and reports pixel percentages. Eleven maintained project files, plus Git/DVC metadata. Data, checkpoints, charts and experiment logs are generated locally.
 
 ## Run on this PC
 
@@ -28,7 +28,57 @@ python -m venv .venv
 
 The PyTorch wheel includes the CUDA runtime needed for these models; a separate full CUDA development toolkit is unnecessary. A compatible NVIDIA driver is required. See the [official PyTorch installation instructions](https://pytorch.org/get-started/locally/).
 
-## Baseline training
+## Broader segmentation training and category hierarchy
+
+`improve.py` adds the available 3,500 labeled OpenEarthMap RGB images: roads, agriculture, trees, water, buildings, developed space, rangeland and bare land. The source is pinned to its dataset revision. Source masks use documented IDs 0–8, not ESA WorldCover IDs. Application codes 110 (roads) and 120 (developed space) are explicit extensions, not ESA codes.
+
+```powershell
+.venv\Scripts\python.exe improve.py prepare
+.venv\Scripts\python.exe improve.py train --epochs 30 --batch 8 --workers 4
+# After an interruption, retain optimizer, scheduler, scaler and saved best weights:
+.venv\Scripts\python.exe improve.py train --epochs 30 --batch 8 --workers 4 --resume
+.venv\Scripts\python.exe -m unittest -v test_project test_improvement
+```
+
+Preparation handles source shards in a bounded download queue, caches aligned 512-pixel RGB JPEGs and nearest-neighbor masks, and removes each processed intermediate parquet shard. It retains a revision-pinned manifest and pixel counts. Training uses paired random crops to 256 pixels, flips, color jitter, class-balanced cross-entropy plus Dice loss, mixed precision, early stopping, background image loaders and atomic resume checkpoints. Validation uses the full cached 512-pixel images. Resumption preserves training state, though background-worker augmentation is not guaranteed to reproduce an uninterrupted run bit for bit.
+
+The 97 named locations are grouped into 67 training, 15 tuning and 15 held-out locations, containing 2,508, 392 and 600 images respectively. This deliberately replaces the source's image-level split. Named-location separation is not a guarantee against all cross-source overlap or a demonstration of Egypt-specific accuracy. The new model has a different label vocabulary; it needs its own baseline rather than silently loading the older ten-class segmentation head. New candidates are kept separate from the active local model until evaluated.
+
+The classifier follows the requested hierarchy:
+
+| Main category | Subcategories |
+|---|---|
+| Agriculture | AnnualCrop, PermanentCrop, Pasture, HerbaceousVegetation |
+| Water | River, SeaLake |
+| Urban | Residential, Industrial |
+| Roads | Highway |
+| Trees | Forest |
+
+Main classifier scores sum their subcategory probabilities; its displayed subcategory belongs to the selected main category. Segmentation groups its own supported labels into the same five broad headings, retaining **Other** and **Uncertain**. It cannot manufacture pixel labels for annual versus permanent crops, river versus lake, residential versus industrial, or highway versus other roads. Tree canopy can include orchards; it is not automatically equivalent to the classifier's Forest label. Rangeland is not automatically cultivated agricultural land. These distinctions require appropriate labeled examples.
+
+Small uploaded images now resize with preserved aspect ratio before inference and return masks/confidence to their original dimensions. Previously, a 235×151 image was padded with many repeated edge pixels. This fix changes context but does not establish accuracy on unfamiliar imagery.
+
+To import independently collected masks encoded in the documented OpenEarthMap 0–8 order, use `--mask-encoding oem`. Do not import the baseline itself as new data. Incremental updates dispatch to the matching revision and taxonomy for the newer model; the older Norway model retains its original evaluation path.
+
+## Focused land-use adaptation
+
+`landuse.py` addresses a different problem from physical tree cover: gardens/orchards may be agricultural land even when covered by tree canopy. It uses the explicit 15-class labels from [GID-15](https://x-ytong.github.io/project/GID.html), through the revision-pinned `snchen1230/GID-15` mirror. The selected sample contains 16 full training scenes and four separate validation-source scenes, distributed over source writer partitions. It is a bounded sample, not the full GID corpus. Two full scenes are assigned to tuning and two to held-out testing before extracting tiles; adjacent tiles from a scene never cross these folds.
+
+```powershell
+.venv\Scripts\python.exe landuse.py prepare --train-per-worker 2
+.venv\Scripts\python.exe landuse.py train --epochs 8 --batch 8 --patience 3
+.venv\Scripts\python.exe landuse.py train --epochs 8 --batch 8 --patience 3 --resume
+```
+
+Preparation yielded 3,877 native-resolution labeled tiles: 3,093 training, 405 tuning and 379 held-out. Combined with compatible OpenEarthMap labels, the adaptation uses 5,601 / 797 / 979 samples. It reuses the trained encoder, decoder and compatible output filters from the broader model, rather than restarting the network from random weights. Ambiguous OpenEarthMap tree/rangeland pixels are ignored in this pass, rather than wrongly teaching that every orchard is forest. Class-balanced cross-entropy plus Dice loss, multi-scale paired crops, flips and rotations are used. The short pass is capped at eight epochs, with early stopping and atomic resume state.
+
+The land-use model predicts the five requested main headings plus Other. Its Agriculture group includes crop fields, garden plots and herbaceous cover as specified by the requested hierarchy; **this is not all cultivated or arable acreage**. The exact ten subcategories remain a separate tile-classification task. GID garden plots, irrigation types, meadow types and traffic land do not provide exact labels for every requested distinction such as grazing pasture or highways.
+
+GID data stores NumPy arrays in LitData chunks. The chunk's declared payload size excludes its header: the downloader uses the actual HTTP file size and validates dimensions and class codes before accepting any tiles. Original source references and scene folds remain in the manifest. The optional `landuse.py fine-masks` command can preserve original fine annotation masks without downloading the RGB arrays again; it is not needed for the main-category adaptation. Independent GID-15 masks can be converted with `--mask-encoding gid15`; do not reimport the baseline itself as new training data.
+
+Incremental updates load the matching source revisions, fixed scene list and label taxonomy. Their original validation anchors retain the same 512-pixel evaluation resolution as the new baselines; the legacy model retains its original resolution.
+
+## Legacy baseline training
 
 ```powershell
 .venv\Scripts\python.exe train.py --task classification --class-epochs 20 --trials 6

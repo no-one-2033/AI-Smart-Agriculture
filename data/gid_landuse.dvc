@@ -1,0 +1,6 @@
+outs:
+- md5: ffd09d6805915b200c29c82a80ed1dac.dir
+  size: 435175689
+  nfiles: 7756
+  hash: md5
+  path: gid_landuse

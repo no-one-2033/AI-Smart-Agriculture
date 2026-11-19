@@ -14,3 +14,4 @@ scipy==1.18.1
 mlflow==3.18.0
 kagglehub==1.0.3
 dvc==3.67.1
+litdata==0.2.76

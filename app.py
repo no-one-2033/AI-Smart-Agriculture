@@ -13,7 +13,7 @@ import plotly.express as px
 import streamlit as st
 import torch
 
-from train import ROOT, MODELS, RESULTS, ESA, build_from_checkpoint, classify_single, percentages, render_overlay, segment_large
+from train import ROOT, MODELS, RESULTS, ESA, HIERARCHY, grouped_cover, grouped_probabilities, build_from_checkpoint, classify_single, percentages, render_overlay, segment_large
 
 st.set_page_config(page_title='Smart Agriculture | Satellite Analysis', page_icon='🛰️', layout='wide')
 st.markdown('''<style>
@@ -22,6 +22,7 @@ st.markdown('''<style>
 </style>''', unsafe_allow_html=True)
 st.title('Smart Agriculture')
 st.caption('Satellite land-cover classification, mixed-land segmentation, and local model monitoring')
+st.caption('Categories: ' + ' | '.join(f'{key}: {", ".join(value)}' for key, value in HIERARCHY.items()))
 
 
 def available(kind):
@@ -34,6 +35,13 @@ def available(kind):
     return sorted(valid, key=lambda v: v['file'] != prod)
 
 
+def segmentation_label(entry):
+    source = entry.get('dataset') or ''
+    label = ('Experimental land-use model' if source.startswith('snchen1230/GID-15') else
+             'Broader road-aware model' if source.startswith('EVER-Z/open_earth_map') else 'Legacy Norway model')
+    return f"{label} | {entry['file']} | validation mIoU {entry['score']:.3f}"
+
+
 @st.cache_resource(show_spinner='Loading trained model...')
 def load_model(path, modified, device_name):
     return build_from_checkpoint(path, torch.device(device_name))
@@ -43,6 +51,8 @@ def get_model(entry):
     path = MODELS / entry['file']
     dev = 'cuda' if torch.cuda.is_available() else 'cpu'
     model, meta = load_model(str(path), path.stat().st_mtime, dev)
+    if meta['task'] == 'segmentation':
+        model.inference_tile = int(meta.get('inference_tile', 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1') else 256))
     if meta.get('quick_run'):
         st.warning('This is a small-sample training demonstration. Its predictions are not validated for practical use.')
     return model, meta, torch.device(dev)
@@ -74,12 +84,13 @@ t1, t2, t3 = st.tabs(['Mixed-land map', 'Single-tile classification', 'Models & 
 
 with t1:
     st.subheader('Analyze land types in one image')
-    st.caption('The ResNet18 U-Net divides an image into overlapping 256-pixel tiles and joins pixel-level predictions. Percentages are predicted image-pixel shares, not surveyed land area.')
+    st.caption('The model analyzes overlapping sections using its validated input size. Percentages are estimated image-pixel shares, not surveyed land area.')
     if not seg_options:
         st.error('No trained segmentation model found. Run `python train.py --task segmentation` first.')
     else:
         entry = st.selectbox('Segmentation model version', seg_options,
-                             format_func=lambda x: f"{x['file']} | mIoU {x['score']:.3f}")
+                             format_func=segmentation_label)
+        st.caption('Validation scores from different datasets are not directly comparable.')
         uploader = st.file_uploader('Upload satellite imagery', type=['png', 'jpg', 'jpeg', 'tif', 'tiff', 'bmp'], key='seg_upload')
         alpha = st.slider('Overlay opacity', 0.1, 1.0, 0.58, 0.05)
         threshold = st.slider('Minimum pixel confidence', 0.0, 0.95, 0.40, 0.05)
@@ -102,29 +113,38 @@ with t1:
                     st.session_state['seg_result'] = {
                         'original': image, 'mask': mask, 'conf': confidences,
                         'meta': meta, 'file': entry['file'], 'duration': elapsed,
+                        'inference_protocol': 2,
                         'input_token': hashlib.sha256(uploader.getvalue()).hexdigest()
                     }
-                    preview = percentages(mask, meta['class_codes'], confidences >= threshold)
+                    preview = percentages(mask, meta['class_codes'], confidences >= threshold, meta.get('taxonomy'))
                     log_event({'kind': 'segmentation', 'model_version': entry['file'], 'width': image.width,
                                'height': image.height, 'seconds': elapsed,
                                'mean_confidence': round(float(confidences.mean()), 4),
                                'distribution': {r['land_type']: r['percentage'] for r in preview}})
                 result = st.session_state.get('seg_result')
-                if result and result['file'] == entry['file'] and result['input_token'] == hashlib.sha256(uploader.getvalue()).hexdigest():
+                if result and result.get('inference_protocol') == 2 and result['file'] == entry['file'] and result['input_token'] == hashlib.sha256(uploader.getvalue()).hexdigest():
                     source = result['original']
                     overlay, color_mask, valid = render_overlay(source, result['mask'], result['meta']['class_codes'],
                                                                result['conf'], threshold, alpha)
-                    values = percentages(result['mask'], result['meta']['class_codes'], valid)
+                    values = percentages(result['mask'], result['meta']['class_codes'], valid, result['meta'].get('taxonomy'))
+                    st.subheader('Main land categories')
+                    st.dataframe(pd.DataFrame(grouped_cover(values)), hide_index=True, width='stretch')
+                    st.caption('Pixel labels do not distinguish crop subtypes, river versus lake, residential versus industrial, or highway versus other roads. Those subcategories belong to the single-tile classifier. Other land remains separate.')
+                    if result['meta'].get('taxonomy') == 'hierarchical-landuse-v1':
+                        st.caption('Agriculture follows your grouping and includes herbaceous cover as well as crop/garden land. It is not all cultivated acreage.')
+                        st.caption('Garden/orchard land can be Agriculture even when it has tree canopy. Unknown image scale and sensor differences can still cause substantial errors.')
+                    if 110 not in result['meta']['class_codes']:
+                        st.warning('This older model has no road label. Its output cannot identify roads.')
                     a, b = st.columns(2)
                     with a:
                         st.image(overlay, caption='Color overlay', width='stretch')
                     with b:
                         st.image(color_mask, caption='Predicted land-type mask', width='stretch')
                     major = next((v for v in values if v['land_type'] != 'Uncertain' and v['pixels'] > 0), None)
-                    crop = sum(v['percentage'] for v in values if v['land_type'] == 'Cropland')
+                    crop = sum(v['percentage'] for v in values if v['land_type'] in ('Cropland', 'Agriculture land', 'Agriculture'))
                     c1, c2, c3 = st.columns(3)
                     c1.metric('Largest land type', major['land_type'] if major else 'Unknown')
-                    c2.metric('Cropland pixels', f'{crop:.2f}%')
+                    c2.metric('Agriculture pixels', f'{crop:.2f}%')
                     c3.metric('Analysis time', f"{result['duration']} s")
                     st.plotly_chart(px.bar(pd.DataFrame(values), x='land_type', y='percentage',
                                            color='land_type', color_discrete_map={r['land_type']: r['color'] for r in values},
@@ -139,7 +159,8 @@ with t1:
                         st.dataframe(pd.DataFrame(values), hide_index=True, width='stretch')
                     st.download_button('Download colored overlay', to_png(overlay), 'land_overlay.png', 'image/png')
                     st.download_button('Download predicted mask', to_png(color_mask), 'land_mask.png', 'image/png')
-                    st.download_button('Download percentages CSV', stat_csv(values), 'land_percentages.csv', 'text/csv')
+                    st.download_button('Download main category percentages', pd.DataFrame(grouped_cover(values)).to_csv(index=False).encode('utf-8-sig'), 'main_categories.csv', 'text/csv')
+                    st.download_button('Download detailed land-cover percentages', stat_csv(values), 'land_percentages.csv', 'text/csv')
                     st.info('Only land cover is predicted. A land-cover map does not establish whether soil is suitable for cultivation. Pixel shares represent area shares only when the image has uniform ground sampling resolution.')
             except Exception as exc:
                 st.error(f'Unable to analyze image: {exc}')
@@ -176,9 +197,14 @@ with t2:
                     result = st.session_state.get('cls_result')
                     if result and result[0] == entry['file'] and result[3] == hashlib.sha256(uploader.getvalue()).hexdigest():
                         rows = result[1]
-                        st.metric('Predicted class', rows[0]['class'])
-                        st.metric('Model confidence', f"{rows[0]['probability']*100:.1f}%")
-                        st.dataframe(pd.DataFrame(rows[:5]), width='stretch', hide_index=True)
+                        groups = grouped_probabilities(rows)
+                        main = groups[0]
+                        subtype = next(row for row in rows if row['class'] in HIERARCHY[main['category']])
+                        st.metric('Main category', main['category'])
+                        st.metric('Category score', f"{main['probability']*100:.1f}%")
+                        st.metric('Most likely subcategory within it', subtype['class'])
+                        st.dataframe(pd.DataFrame(groups), hide_index=True, width='stretch')
+                        st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
             except Exception as exc:
                 st.error(f'Unable to classify tile: {exc}')
 

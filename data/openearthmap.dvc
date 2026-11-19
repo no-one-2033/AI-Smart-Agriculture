@@ -1,0 +1,6 @@
+outs:
+- md5: 7ae1491c28f85d40f72432c822dc47dc.dir
+  size: 496729978
+  nfiles: 7001
+  hash: md5
+  path: openearthmap

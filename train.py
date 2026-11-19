@@ -47,7 +47,35 @@ ESA = {
     90: ('Wetland', '#5ED1BF'),
     95: ('Mangroves', '#26728D'),
     100: ('Moss and lichen', '#B2A0B9'),
+    110: ('Roads', '#F28C28'),  # Application extension, not an ESA code.
+    120: ('Developed space', '#9E6B8F'),  # OpenEarthMap extension.
+    130: ('Other', '#747B89'),
 }
+
+HIERARCHY = {
+    'Agriculture': ['AnnualCrop', 'PermanentCrop', 'Pasture', 'HerbaceousVegetation'],
+    'Water': ['River', 'SeaLake'], 'Urban': ['Residential', 'Industrial'],
+    'Roads': ['Highway'], 'Trees': ['Forest'],
+}
+OEM_NAMES = {60: 'Bare land', 30: 'Rangeland', 120: 'Developed space', 110: 'Roads',
+             10: 'Trees', 80: 'Water', 40: 'Agriculture land', 50: 'Buildings'}
+
+
+def grouped_probabilities(rows):
+    lookup = {r['class']: r['probability'] for r in rows}
+    return sorted([{'category': main, 'probability': sum(lookup.get(label, 0) for label in children)}
+                   for main, children in HIERARCHY.items()], key=lambda r: -r['probability'])
+
+
+def grouped_cover(rows):
+    mapping = {'Agriculture': 'Agriculture', 'Urban': 'Urban', 'Cropland': 'Agriculture', 'Agriculture land': 'Agriculture', 'Buildings': 'Urban', 'Water': 'Water', 'Built-up': 'Urban',
+               'Developed space': 'Urban', 'Roads': 'Roads', 'Trees': 'Trees', 'Uncertain': 'Uncertain'}
+    groups = dict.fromkeys([*HIERARCHY, 'Other', 'Uncertain'], 0)
+    for row in rows:
+        groups[mapping.get(row['land_type'], 'Other')] += row['pixels']
+    total = sum(groups.values())
+    return [{'category': key, 'pixels': value, 'percentage': round(100 * value / max(total, 1), 2)}
+            for key, value in groups.items()]
 
 
 def stamp():
@@ -250,6 +278,8 @@ def train_epoch(model, loader, optimizer, device, scaler, criterion, seg=False):
         scaler.update()
         loss_sum += loss.item()
         steps += 1
+        if os.environ.get('AGRI_PROGRESS') and steps % 100 == 0:
+            print(f'Training progress: {steps}/{len(loader)} batches, mean loss={loss_sum / steps:.4f}', flush=True)
     return loss_sum / max(steps, 1)
 
 
@@ -551,10 +581,11 @@ def detect_mask_mapping(values, encoding='raw'):
 
 
 class SegmentationData(Dataset):
-    def __init__(self, ds, ids, source_to_code, class_codes, train=False):
+    def __init__(self, ds, ids, source_to_code, class_codes, train=False, size=SIZE):
         self.ds = ds
         self.ids = list(map(int, ids))
         self.train = train
+        self.size = size
         self.source_to_code = source_to_code
         self.class_codes = list(class_codes)
         self.code_to_idx = {v: j for j, v in enumerate(class_codes)}
@@ -565,8 +596,8 @@ class SegmentationData(Dataset):
 
     def __getitem__(self, idx):
         row = self.ds[self.ids[idx]]
-        image = row['image'].convert('RGB').resize((SIZE, SIZE), Image.Resampling.BILINEAR)
-        mask = row['mask'].resize((SIZE, SIZE), Image.Resampling.NEAREST)
+        image = row['image'].convert('RGB').resize((self.size, self.size), Image.Resampling.BILINEAR)
+        mask = row['mask'].resize((self.size, self.size), Image.Resampling.NEAREST)
         if self.train:
             if random.random() < 0.5:
                 image, mask = ImageOps.mirror(image), ImageOps.mirror(mask)
@@ -700,6 +731,9 @@ def build_from_checkpoint(path, device='cpu'):
     else:
         raise ValueError('Unknown checkpoint task')
     model.load_state_dict(checkpoint['model'], strict=True)
+    if meta['task'] == 'segmentation':
+        evaluated_size = 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1') else SIZE
+        model.inference_tile = int(meta.get('inference_tile', evaluated_size))
     model.to(device).eval()
     return model, meta
 
@@ -722,10 +756,22 @@ def tile_starts(length, tile, step):
 
 
 @torch.inference_mode()
-def segment_large(model, image, device='cpu', tile=SIZE, overlap=64, batch_size=6):
+def segment_large(model, image, device='cpu', tile=None, overlap=64, batch_size=6):
+    tile = int(getattr(model, 'inference_tile', SIZE)) if tile is None else tile
     if tile < 32 or not 0 <= overlap < tile or batch_size < 1:
         raise ValueError('Require tile >= 32, 0 <= overlap < tile, batch_size >= 1')
+    if max(image.size) / min(image.size) > 16:
+        raise ValueError('Image is too elongated; crop it into less narrow sections before analysis')
     model.eval()
+    if min(image.size) < tile:
+        # Preserve aspect ratio and real context instead of filling much of the tile with repeated edges.
+        width, height = image.size
+        scale = tile / min(width, height)
+        enlarged = image.resize((max(tile, round(width * scale)), max(tile, round(height * scale))), Image.Resampling.BILINEAR)
+        mask, confidence = segment_large(model, enlarged, device, tile, overlap, batch_size)
+        mask = np.asarray(Image.fromarray(mask).resize((width, height), Image.Resampling.NEAREST)).copy()
+        confidence = np.asarray(Image.fromarray(confidence).resize((width, height), Image.Resampling.BILINEAR)).copy()
+        return mask, confidence
     original = np.asarray(image.convert('RGB'), dtype=np.uint8)
     h, w = original.shape[:2]
     ph, pw = max(0, tile - h), max(0, tile - w)
@@ -771,14 +817,18 @@ def render_overlay(image, mask, codes, confidence=None, threshold=0, alpha=0.60)
     return result, color_only, use
 
 
-def percentages(mask, codes, valid=None):
+def percentages(mask, codes, valid=None, taxonomy=None):
     if valid is None:
         valid = np.ones(mask.shape, dtype=bool)
     size = mask.size
     items = []
     for idx, code in enumerate(codes):
         count = int(((mask == idx) & valid).sum())
-        items.append({'land_type': ESA[int(code)][0], 'percentage': round(100 * count / size, 2),
+        if taxonomy == 'hierarchical-landuse-v1':
+            name = {40: 'Agriculture', 80: 'Water', 50: 'Urban', 110: 'Roads', 10: 'Trees', 130: 'Other'}[int(code)]
+        else:
+            name = OEM_NAMES[int(code)] if taxonomy == 'openearthmap-v1' else ESA[int(code)][0]
+        items.append({'land_type': name, 'percentage': round(100 * count / size, 2),
                       'pixels': count, 'color': ESA[int(code)][1]})
     uncertain = int((~valid).sum())
     if uncertain:

@@ -106,7 +106,15 @@ def normalized_mask(obj, mask_encoding):
         if pixels.dtype.kind not in 'iu':
             raise ValueError('Segmentation masks must have integer class codes')
         codes = {int(x) for x in np.unique(pixels)}
-        if mask_encoding == 'indexed':
+        if mask_encoding == 'gid15':
+            if not codes.issubset(set(range(16))):
+                raise ValueError('Expected documented GID-15 mask codes 0-15')
+            pixels = np.array([0, 50, 50, 50, 110, 40, 40, 40, 40, 10, 130, 40, 40, 80, 80, 80], dtype=np.uint8)[pixels.astype(int)]
+        elif mask_encoding == 'oem':
+            if not codes.issubset(set(range(9))):
+                raise ValueError('Expected documented OpenEarthMap mask codes 0-8')
+            pixels = np.array([0, 60, 30, 120, 110, 10, 80, 40, 50], dtype=np.uint8)[pixels.astype(int)]
+        elif mask_encoding == 'indexed':
             if not codes.issubset(set(range(12))):
                 raise ValueError(f'Expected mask indices 0–11, found {codes}')
             lut = np.array([0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 95, 100], dtype=np.uint8)
@@ -258,7 +266,7 @@ def ingest_hf(repo, split, kind, image_col, label_col, mask_col, mask_encoding, 
     from datasets import load_dataset
     if kind == 'classification' and repo == t.SOURCE_CLS:
         raise ValueError('EuroSAT is already the baseline dataset. Do not reingest it as new training data.')
-    if kind == 'segmentation' and repo == t.SOURCE_SEG:
+    if kind == 'segmentation' and repo in (t.SOURCE_SEG, 'EVER-Z/open_earth_map', 'snchen1230/GID-15'):
         raise ValueError('The original segmentation dataset is already used for evaluation. Do not reingest it as new training data.')
     dataset = load_dataset(repo, split=split, cache_dir=str(t.DATA / 'huggingface'), streaming=bool(limit))
     if kind == 'classification':
@@ -384,7 +392,14 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
         criterion = nn.CrossEntropyLoss()
         score_key = 'macro_f1'
     else:
-        original, split, mapping, codes, _ = t.get_segmentation_data()
+        if meta.get('taxonomy') == 'hierarchical-landuse-v1':
+            from landuse import incremental_data
+            original, split, mapping, codes, _ = incremental_data(meta)
+        elif meta.get('taxonomy') == 'openearthmap-v1':
+            from improve import get_incremental_data
+            original, split, mapping, codes, _ = get_incremental_data(meta['dataset_revision'])
+        else:
+            original, split, mapping, codes, _ = t.get_segmentation_data()
         if meta.get('dataset_fingerprint') and meta['dataset_fingerprint'] != original._fingerprint:
             raise RuntimeError('Baseline dataset changed; evaluate a new baseline before updating')
         if list(codes) != list(meta['class_codes']):
@@ -395,7 +410,8 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
             if unknown:
                 raise ValueError(f'Mask classes absent from baseline vocabulary: {sorted(unknown)}')
         replay = t.SegmentationData(original, choose_replay(split['train'], max(0, replay_count - len(previous)), t.SEED), mapping, codes, train=True)
-        validation = t.SegmentationData(original, split['val'], mapping, codes, train=False)
+        anchor_size = 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1') else t.SIZE
+        validation = t.SegmentationData(original, split['val'], mapping, codes, train=False, size=anchor_size)
         custom_train = CuratedSegmentation(fresh, codes)
         previous_train = CuratedSegmentation(previous, codes)
         custom_val = CuratedSegmentation(new_val, codes, train=False) if new_val else None
@@ -475,7 +491,7 @@ def main():
     inp.add_argument('--image-col', default='image')
     inp.add_argument('--label-col', default='label')
     inp.add_argument('--mask-col', default='mask')
-    inp.add_argument('--mask-encoding', choices=['raw', 'indexed'], default='raw')
+    inp.add_argument('--mask-encoding', choices=['raw', 'indexed', 'oem', 'gid15'], default='raw')
     inp.add_argument('--slug', help='Kaggle username/dataset-slug')
     inp.add_argument('--limit', type=int, default=0, help='Max images; 0 means all')
     up = sub.add_parser('update', help='Fine-tune existing model on newly imported data with replay')

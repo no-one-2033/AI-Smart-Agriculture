@@ -1,3 +1,59 @@
+# Smart Agriculture improvement report — 19 November 2026
+
+The model is improved, but remains an **experimental prototype**, not a reliable tool for measuring this scene's land percentages. The supplied image has no pixel ground truth, and its location, sensor and resolution are unknown. Water boundaries and some urban predictions remain questionable.
+
+## What caused the original failure
+
+- The original Norway/WorldCover segmentation head had no road class, so it could never produce the requested road map.
+- Physical tree canopy and functional land use are different targets. Orchards can be agricultural land while having tree canopy. The EuroSAT subcategories were image labels, not pixel labels for the segmentation model.
+- The initial model had only three training epochs and a strongly tree-dominated Norway dataset.
+- The supplied 235×151 image was padded to 256×256 by repeating its edges. About 45.9% of that model input was artificial padding. The original 50.29% Trees / 44.91% Uncertain result was reproduced exactly before fixing the preprocessing.
+- A further inference mismatch was found: the new models were validated at 512 pixels, while the app defaulted to 256-pixel tiles. The model loader and app now preserve the validated 512-pixel context for these models, invalidate older cached results, and retain 256 for the legacy model. Small images resize with preserved aspect ratio; output masks return to the original dimensions. An unvalidated square-warping diagnostic was not shipped.
+
+## Training actually run locally
+
+RTX 4050 GPU, PyTorch 2.11.0+cu128, mixed precision. Background loading and larger batches substantially increased GPU utilization; checkpoints were reused when changing loader settings.
+
+1. **Broader land-cover baseline:** all 3,500 available labeled OpenEarthMap images were prepared. Named-location grouping gave 2,508 training / 392 tuning / 600 held-out images. Training ran **28 epochs**, stopped after eight epochs without improving the best tuning score, and restored the best checkpoint. Best eight-class tuning mIoU: 0.487951; eight-class held-out mIoU: 0.418941.
+2. **Focused land-use adaptation:** a bounded GID-15 sample of 16 full training scenes and four separate validation-source scenes produced 3,877 native-resolution tiles. Two full validation-source scenes went to tuning and two to held-out testing before tiling. The sample is not the full GID corpus. Garden/forest class definitions were checked; an included training scene contains 441,755 pixels annotated as garden plot in the source.
+3. **Combined adaptation:** 5,601 training / 797 tuning / 979 held-out samples. Compatible encoder, decoder and output filters were transferred from the broader model. Ambiguous OpenEarthMap canopy/rangeland labels were ignored for the functional land-use distinction. Training ran **seven epochs**, stopped early after three non-improving epochs, and restored epoch four. Best tuning mIoU: 0.529409; held-out mIoU: 0.565933.
+
+This final pass was capped at eight epochs. No further dataset/model search or repeated training pass was launched after it.
+
+## Same-task comparison
+
+All three checkpoints were evaluated against the same 979 held-out samples and the same six headings: Agriculture, Water, Urban, Roads, Trees and Other. Unknown or incompatible reference pixels were excluded. Older grass/rangeland predictions were mapped to the requested herbaceous Agriculture heading rather than being unfairly assigned to Other. Evaluation used the common 512-pixel reference images. These numbers are mean intersection-over-union, **not classification accuracy**.
+
+| Checkpoint | Mean IoU | Agriculture IoU | Roads IoU | Water IoU |
+|---|---:|---:|---:|---:|
+| Original Norway model | 0.150 | 0.376 | 0.000 | 0.059 |
+| Broader cover model | 0.534 | 0.659 | 0.536 | 0.292 |
+| Focused land-use model | 0.566 | 0.805 | 0.550 | 0.509 |
+
+The new models have different ontologies from the legacy head; their original registry validation scores cannot be compared directly. Named-location grouping was used for OpenEarthMap and whole-scene grouping for GID tiles. Cross-source geographic overlap has not been ruled out, and only two selected GID scenes contribute to its held-out subset. This is not an Egypt-specific deployment benchmark.
+
+## Category behavior
+
+The image classifier uses the requested hierarchy: Agriculture → AnnualCrop/PermanentCrop/Pasture/HerbaceousVegetation; Water → River/SeaLake; Urban → Residential/Industrial; Roads → Highway; Trees → Forest. Group probabilities sum the appropriate subcategories, and the displayed subcategory belongs to its displayed parent.
+
+The experimental pixel model predicts the five main headings plus Other and Uncertain. Agriculture includes crop/garden land and herbaceous cover under the requested grouping; it does not mean all currently cultivated or arable acreage. The exact ten subcategories are not established pixel-level outputs. Crop management, pasture use and highway status cannot be manufactured by renaming unsupported labels.
+
+## Verification and storage
+
+- **26 regression tests passed**, including both update paths, label conversion, hierarchy accounting, ignored ambiguous supervision, variable class-count loss, small-image context, and deployment-context selection.
+- The three-tab Streamlit application check passed. Real checkpoints loaded and inference returned masks at the original image dimensions.
+- MLflow recorded the new runs and checkpoint artifacts. Checkpoints and source manifests retain revision/parent information.
+- Original models remain available for comparison and rollback. The best land-use candidate is selected locally as **experimental**.
+- The broader dataset, GID cache and model checkpoints are versioned through DVC. The backup remains in the original approved local folder; D: folder creation was denied by Windows. It is not an off-device backup.
+- Incremental evaluation preserves the new baselines' 512-pixel validation resolution and their fixed source/scene lists.
+
+The refreshed image preview and CSV contain **model estimates only**. No accuracy measurement can be calculated for the supplied photo without a reference annotation. Additional blind training should not be mistaken for evidence that this particular scene is correct.
+
+
+---
+
+# Earlier validation: 18 November 2026
+
 # Validation performed on 18 November 2026
 
 Machine: Windows, NVIDIA GeForce RTX 4050 Laptop GPU, 6 GiB VRAM. Original default Anaconda PyTorch was CPU-only and failed with a duplicate OpenMP runtime. A clean project environment was configured separately; the base installation is unchanged.
