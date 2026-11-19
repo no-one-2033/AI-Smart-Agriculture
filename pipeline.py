@@ -130,6 +130,20 @@ def normalized_mask(obj, mask_encoding):
 
 def ingest_items(items, kind, source, mask_encoding='raw', max_items=0):
     rows = manifest_rows()
+    protection_path = t.DATA / 'evaluation' / 'protection.json'
+    protected = set()
+    if protection_path.exists():
+        protection = json.loads(protection_path.read_text(encoding='utf-8'))
+        fingerprint = protection.pop('fingerprint')
+        digest = hashlib.sha256(json.dumps(protection, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        if fingerprint != digest:
+            raise ValueError('Evaluation protection metadata changed; review it before ingestion')
+        manifest = json.loads((protection_path.parent / 'manifest.json').read_text(encoding='utf-8'))
+        manifest_fingerprint = manifest.pop('fingerprint')
+        if (hashlib.sha256(json.dumps(manifest, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+                != manifest_fingerprint or protection['manifest_fingerprint'] != manifest_fingerprint):
+            raise ValueError('Evaluation protection does not match the frozen manifest')
+        protected = set(protection['pixel_fingerprints'])
     known = {r['id']: r for r in rows}
     new, skipped, errors = 0, 0, []
     if kind == 'classification':
@@ -148,6 +162,10 @@ def ingest_items(items, kind, source, mask_encoding='raw', max_items=0):
             break
         try:
             image_bytes, dims = normalized_image(item['image'])
+            if protected:
+                with Image.open(io.BytesIO(image_bytes)) as decoded:
+                    if t.pixel_fingerprint(decoded) in protected:
+                        raise ValueError('Protected evaluation/challenge image cannot be ingested for training')
             digest = hashlib.sha256(image_bytes).hexdigest()
             unique = f'{kind}:{digest}'
             if unique in known:

@@ -1,5 +1,6 @@
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
@@ -87,6 +88,12 @@ def seed_all(seed=SEED):
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
+
+
+def pixel_fingerprint(image):
+    image = image.convert('RGB')
+    dimensions = image.width.to_bytes(4, 'little') + image.height.to_bytes(4, 'little')
+    return hashlib.sha256(dimensions + image.tobytes()).hexdigest()
 
 
 def device_name():
