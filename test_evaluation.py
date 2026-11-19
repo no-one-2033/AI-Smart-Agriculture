@@ -76,3 +76,30 @@ class ProtectionTests(unittest.TestCase):
                 (review/'manifest.json').write_text(json.dumps(dict(manifest, fingerprint=fingerprint)))
                 with self.assertRaises(ValueError):
                     p.ingest_items([], 'classification', 'test')
+
+
+class EvaluationRunTests(unittest.TestCase):
+    def test_run_creates_results_and_uses_locked_tile_protocol(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from PIL import Image
+        import train as t
+        import landuse as lu
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'models').mkdir()
+            (root/'models'/'test.pt').write_bytes(b'fixture')
+            (root/'models'/'registry.json').write_text(json.dumps({'production':{'segmentation':'test.pt'}}))
+            truth = np.arange(6, dtype='uint8').reshape(2,3)
+            image = Image.new('RGB', (3,2))
+            image.save(root/'image.png')
+            Image.fromarray(truth).save(root/'mask.png')
+            manifest = {'samples':[{'id':'fixture','source':'fixture','group':'scene','image':'image.png','mask':'mask.png'}], 'protocol':{'tile':512,'overlap':64,'confidence':.4}, 'fingerprint':'fixture', 'review_status':'pending'}
+            with patch.object(t,'ROOT',root), patch.object(t,'MODELS',root/'models'), patch.object(t,'RESULTS',root/'new-results'), patch.object(e,'ROOT',root), patch.object(e,'load_verified_manifest',return_value=manifest), patch.object(t,'device_name',return_value='cpu'), patch.object(t,'build_from_checkpoint',return_value=(object(),{'taxonomy':'hierarchical-landuse-v1','class_codes':lu.CODES})), patch.object(t,'segment_large',return_value=(truth,np.ones((2,3)))) as segment, patch.object(t,'render_overlay',return_value=(image,None,None)):
+                e.run()
+                self.assertEqual(segment.call_args.kwargs['tile'],512)
+                report=json.loads((t.RESULTS/'diagnostic_evaluation.json').read_text())
+                self.assertEqual(report['metrics']['mean_iou'],1)
+                self.assertFalse(report['release_gate']['passed'])

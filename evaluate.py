@@ -192,11 +192,14 @@ def run():
     device = t.device_name(); model, meta = t.build_from_checkpoint(t.MODELS / filename, device)
     if meta.get('taxonomy') != 'hierarchical-landuse-v1':
         raise ValueError('This diagnostic protocol requires the six-heading land-use model')
+    protocol = manifest['protocol']
+    if protocol != {'tile': 512, 'overlap': 64, 'confidence': .4}:
+        raise ValueError('Unsupported evaluation protocol; create a separately validated version')
     rows = []
     for i, sample in enumerate(manifest['samples']):
         image = Image.open(t.ROOT / sample['image']).convert('RGB')
         truth = np.asarray(Image.open(t.ROOT / sample['mask']))
-        prediction, confidence = t.segment_large(model, image, device, overlap=64, batch_size=2)
+        prediction, confidence = t.segment_large(model, image, device, tile=protocol['tile'], overlap=protocol['overlap'], batch_size=2)
         row = measures(truth, prediction, confidence)
         row.update({key: sample[key] for key in ['id', 'source', 'group']}); rows.append(row)
         overlay, _, _ = t.render_overlay(image, prediction, meta['class_codes'], confidence, .4)
@@ -206,6 +209,7 @@ def run():
               'by_source': {source: summarize([r for r in rows if r['source'] == source]) for source in {r['source'] for r in rows}},
               'samples': rows, 'protocol': manifest['protocol'], 'reference_review': manifest['review_status']}
     report['release_gate'] = release_gate(report, manifest['review_status'])
+    t.RESULTS.mkdir(parents=True, exist_ok=True)
     (t.RESULTS / 'diagnostic_evaluation.json').write_text(json.dumps(report, indent=2))
     print(json.dumps({key: report[key] for key in ['metrics', 'release_gate']}, indent=2))
 
