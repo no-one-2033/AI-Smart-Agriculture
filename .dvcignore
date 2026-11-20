@@ -1,3 +1,9 @@
 # Add patterns of files dvc should ignore, which could improve
 # the performance. Learn more at
 # https://dvc.org/doc/user-guide/dvcignore
+
+# Transient source downloads and decoder work are reproducible, not dataset artifacts.
+data/gid_landuse/*.part
+data/gid_landuse/train-*.bin
+data/gid_landuse/validation-*.bin
+data/gid_landuse/decode/

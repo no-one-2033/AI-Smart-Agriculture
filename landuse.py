@@ -280,7 +280,7 @@ def incremental_data(meta):
     return Raw(), split, {code: code for code in CODES}, CODES, 'land-use application codes'
 
 
-def refinement_state(state):
+def refinement_state(state, retention_scene=None):
     """Reserve a whole existing training scene to check forest retention, not unseen generalization."""
     totals = {}
     for row in state['records']:
@@ -290,7 +290,9 @@ def refinement_state(state):
     eligible = sorted(scene for scene, counts in totals.items() if counts[4] >= 100000)
     if not eligible:
         raise ValueError('No forest-containing training scene available for retention validation')
-    scene = min(eligible, key=lambda name: hashlib.sha256(('forest-retention-42:' + name).encode()).hexdigest())
+    scene = retention_scene or min(eligible, key=lambda name: hashlib.sha256(('forest-retention-42:' + name).encode()).hexdigest())
+    if scene not in eligible:
+        raise ValueError('Pinned forest retention scene is missing or has insufficient forest reference')
     records = [dict(row, fold='val') if row['scene'] == scene else dict(row) for row in state['records']]
     return dict(state, records=records), scene
 
@@ -346,12 +348,22 @@ class NativeLandUse(torch.utils.data.Dataset):
         return TF.normalize(TF.to_tensor(image), t.MEAN, t.STD), torch.from_numpy(np.asarray(mask, dtype='int64').copy())
 
 
-def fit(epochs=8, batch=8, resume=False, patience=3, refine=False):
+def fit(epochs=8, batch=8, resume=False, patience=3, refine=False, parent_filename=None):
+    if parent_filename and (not refine or Path(parent_filename).name != parent_filename):
+        raise ValueError('An explicit parent must be a checkpoint filename used with --refine')
     t.seed_all(); device = t.device_name()
     state, oem, data = datasets()
     retention_scene = None
     if refine:
-        state, retention_scene = refinement_state(state)
+        policy_path = ROOT / 'refinement_split.json'
+        if policy_path.exists():
+            policy = json.loads(policy_path.read_text())
+            if policy['gid_revision'] != state['revision']:
+                raise ValueError('Pinned retention policy source revision changed')
+            state, retention_scene = refinement_state(state, policy['retention_scene'])
+        else:
+            state, retention_scene = refinement_state(state)
+            policy_path.write_text(json.dumps({'version': 1, 'gid_revision': state['revision'], 'retention_scene': retention_scene, 'previously_seen_by_parent': True}, indent=2))
         original_train, original_val, original_test = im.partitions(oem)
         data = [None, torch.utils.data.ConcatDataset([PartialOEM(original_val), GIDData([row for row in state['records'] if row['fold'] == 'val'])]), data[2]]
         data[0] = NativeLandUse(state['records'], oem)
@@ -364,12 +376,18 @@ def fit(epochs=8, batch=8, resume=False, patience=3, refine=False):
     print('LANDUSE split sizes:', *map(len, data), flush=True)
     t.RESULTS.mkdir(parents=True, exist_ok=True)
     if refine:
-        previous = json.loads((t.MODELS / 'registry.json').read_text())['production']['segmentation']
+        registry = json.loads((t.MODELS / 'registry.json').read_text())
+        previous = parent_filename or registry['production']['segmentation']
+        if previous not in {entry['file'] for entry in registry['segmentation']}:
+            raise ValueError('Unknown refinement parent checkpoint')
         model, parent_meta = t.build_from_checkpoint(t.MODELS / previous)
         if parent_meta.get('taxonomy') != 'hierarchical-landuse-v1' or parent_meta['class_codes'] != CODES:
             raise ValueError('Refinement requires the existing six-category land-use checkpoint')
-        if (parent_meta['gid_revision'], parent_meta['dataset_revision'], sorted(parent_meta['gid_scenes'])) != (state['revision'], oem['revision'], sorted(state['scenes'])):
-            raise ValueError('Refinement source snapshot differs from parent')
+        if (parent_meta['gid_revision'], parent_meta['dataset_revision']) != (state['revision'], oem['revision']) or not set(parent_meta['gid_scenes']) <= set(state['scenes']):
+            raise ValueError('Refinement removed a parent scene or changed source revisions')
+        added_scenes = set(state['scenes']) - set(parent_meta['gid_scenes'])
+        if any(not scene.startswith('train/') for scene in added_scenes):
+            raise ValueError('New validation/test scenes require a separately versioned evaluation protocol')
         learning_rate = 2e-5
     else:
         previous = json.loads((t.RESULTS / 'oem_report.json').read_text())['checkpoint']
@@ -448,6 +466,11 @@ def fit(epochs=8, batch=8, resume=False, patience=3, refine=False):
     if refine:
         meta['training_config']['retention_scene'] = retention_scene
         meta['training_config']['retention_previously_seen_by_parent'] = True
+        meta['training_config']['added_training_scenes'] = len(added_scenes)
+        meta['training_config']['gid_training_scenes'] = len({r['scene'] for r in state['records'] if r['fold'] == 'train'})
+        meta['inference_tile'] = 512
+        meta['training_config']['selected_parent'] = bool(best <= baseline['mean_iou'])
+        meta['training_config']['selected_epoch'] = 0 if best <= baseline['mean_iou'] else max(history, key=lambda row: row['val_mean_iou'])['epoch']
     meta['dataset_fingerprint'] = hashlib.sha256(json.dumps([state['revision'], oem['revision'], meta['gid_scenes']]).encode()).hexdigest()
     path = t.record_checkpoint('segmentation', model, meta, best, deploy=False)
     mlflow = t.configure_tracking('segmentation')
@@ -466,10 +489,11 @@ if __name__ == '__main__':
     parser.add_argument('--train-per-worker', type=int, default=2)
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--refine', action='store_true', help='Continue the selected land-use model at native 512-pixel resolution')
+    parser.add_argument('--parent', help='Registered checkpoint filename to refine without changing the active dashboard model')
     args = parser.parse_args()
     if args.action == 'prepare':
         prepare(args.train_per_worker)
     elif args.action == 'fine-masks':
         preserve_fine_masks()
     else:
-        fit(args.epochs, args.batch, args.resume, args.patience, args.refine)
+        fit(args.epochs, args.batch, args.resume, args.patience, args.refine, args.parent)

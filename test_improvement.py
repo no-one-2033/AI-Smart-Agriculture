@@ -181,3 +181,11 @@ class IncrementalRetentionTests(unittest.TestCase):
                 self.assertEqual(len(split['train']),1)
                 self.assertEqual(len(split['val']),2)
                 self.assertEqual(len(split['test']),1)
+
+
+class PinnedRetentionTests(unittest.TestCase):
+    def test_more_data_does_not_move_the_locked_retention_scene(self):
+        rows=[{'scene':name,'id':name,'fold':'train','counts':[1,1,1,1,100001,1]} for name in ['old-forest','new-forest']]
+        result,scene=landuse.refinement_state({'records':rows},'old-forest')
+        self.assertEqual(scene,'old-forest')
+        self.assertEqual([r['fold'] for r in result['records']],['val','train'])
