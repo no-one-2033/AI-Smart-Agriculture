@@ -50,7 +50,7 @@ ESA = {
     100: ('Moss and lichen', '#B2A0B9'),
     110: ('Roads', '#F28C28'),  # Application extension, not an ESA code.
     120: ('Developed space', '#9E6B8F'),  # OpenEarthMap extension.
-    130: ('Other', '#747B89'),
+    130: ('Other', '#B9AC97'),
 }
 
 HIERARCHY = {
@@ -268,6 +268,10 @@ def autocast(device):
 
 def train_epoch(model, loader, optimizer, device, scaler, criterion, seg=False):
     model.train()
+    if getattr(model, 'freeze_batch_norm', False):
+        for layer in model.modules():
+            if isinstance(layer, nn.modules.batchnorm._BatchNorm):
+                layer.eval()
     loss_sum = 0.0
     steps = 0
     for x, y in loader:
@@ -741,6 +745,7 @@ def build_from_checkpoint(path, device='cpu'):
     if meta['task'] == 'segmentation':
         evaluated_size = 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1') else SIZE
         model.inference_tile = int(meta.get('inference_tile', evaluated_size))
+        model.freeze_batch_norm = bool(meta.get('freeze_batch_norm', False))
     model.to(device).eval()
     return model, meta
 

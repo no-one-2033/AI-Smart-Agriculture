@@ -321,7 +321,9 @@ class PartialLandUseLoss(nn.Module):
 
 class NativeLandUse(torch.utils.data.Dataset):
     """Train at the same 512-pixel context used by validation and deployment."""
-    def __init__(self, gid, oem):
+    def __init__(self, gid, oem, training=True, low_resolution=False):
+        self.training = training
+        self.low_resolution = low_resolution
         self.rows = [dict(row, source='gid') for row in gid if row['fold'] == 'train']
         self.rows += [dict(row, source='oem') for row in im.partitions(oem)[0]]
         if not self.rows:
@@ -359,14 +361,18 @@ class NativeLandUse(torch.utils.data.Dataset):
         if not set(np.unique(labels)) <= {0, 1, 2, 3, 4, 5, 6, 7, 255}:
             raise ValueError('Invalid land-use label codes')
         mask = Image.fromarray(labels.astype('uint8'))
-        if random.random() < .5:
-            image, mask = TF.hflip(image), TF.hflip(mask)
-        if random.random() < .5:
-            image, mask = TF.vflip(image), TF.vflip(mask)
-        turns = random.randint(0, 3)
-        if turns:
-            image, mask = image.rotate(90 * turns), mask.rotate(90 * turns)
-        image = transforms.ColorJitter(.08, .08, .05, .005)(image)
+        if self.training:
+            if self.low_resolution and random.random() < .5:
+                side = random.choice([128, 192, 256, 384])
+                image = image.resize((side, side), Image.Resampling.BILINEAR).resize((512, 512), Image.Resampling.BILINEAR)
+            if random.random() < .5:
+                image, mask = TF.hflip(image), TF.hflip(mask)
+            if random.random() < .5:
+                image, mask = TF.vflip(image), TF.vflip(mask)
+            turns = random.randint(0, 3)
+            if turns:
+                image, mask = image.rotate(90 * turns), mask.rotate(90 * turns)
+            image = transforms.ColorJitter(.08, .08, .05, .005)(image)
         return TF.normalize(TF.to_tensor(image), t.MEAN, t.STD), torch.from_numpy(np.asarray(mask, dtype='int64').copy())
 
 
@@ -485,6 +491,8 @@ def fit(epochs=8, batch=8, resume=False, patience=3, refine=False, parent_filena
             'taxonomy': 'hierarchical-landuse-v1', 'class_codes': CODES, 'class_names': NAMES,
             'gid_revision': state['revision'], 'dataset_revision': oem['revision'], 'updated_from': previous,
             'training_config': {'epochs_completed': len(history), 'batch': batch, 'lr': learning_rate, 'train_samples': len(data[0]), 'native_resolution': 512 if refine else 256}}
+    meta['freeze_batch_norm'] = bool(getattr(model, 'freeze_batch_norm', False))
+    meta['training_config']['freeze_batch_norm'] = meta['freeze_batch_norm']
     meta['gid_scenes'] = sorted(state['scenes'])
     if refine:
         meta['training_config']['retention_scene'] = retention_scene
@@ -506,17 +514,201 @@ def fit(epochs=8, batch=8, resume=False, patience=3, refine=False, parent_filena
     print('LANDUSE_TRAINING_COMPLETE', path.name, score['mean_iou'], flush=True)
 
 
+def calibrate(parent_filename, images=384, seed=42):
+    """Re-estimate BN from balanced training sources; choose using retention validation only."""
+    from torch.optim.swa_utils import update_bn
+    import pipeline as registry_io
+    if not parent_filename or parent_filename not in {r['file'] for r in registry_io.read_registry().get('segmentation', [])}:
+        raise ValueError('Calibration requires a registered segmentation checkpoint filename')
+    if images < 2 or images % 2:
+        raise ValueError('Calibration image count must be a positive even number')
+    t.seed_all(); device = t.device_name()
+    model, meta = t.build_from_checkpoint(t.MODELS / parent_filename, device)
+    if meta.get('taxonomy') != 'hierarchical-landuse-v1' or meta['class_codes'] != CODES:
+        raise ValueError('Calibration requires the six-heading land-use model')
+    state = json.loads((ROOT / 'manifest.json').read_text())
+    oem = json.loads((im.CACHE / 'manifest.json').read_text())
+    if (meta['gid_revision'], meta['dataset_revision']) != (state['revision'], oem['revision']):
+        raise ValueError('Calibration source revisions differ from the checkpoint')
+    expected = set(meta['gid_scenes'])
+    if not expected <= set(state['scenes']):
+        raise ValueError('A parent source scene is missing')
+    policy = json.loads((ROOT / 'refinement_split.json').read_text())
+    if policy['gid_revision'] != state['revision'] or meta.get('training_config', {}).get('retention_scene', policy['retention_scene']) != policy['retention_scene']:
+        raise ValueError('Calibration retention policy differs from the checkpoint')
+    state = dict(state, records=[r for r in state['records'] if r['scene'] in expected])
+    state, retention = refinement_state(state, policy['retention_scene'])
+    data = NativeLandUse(state['records'], oem, training=False)
+    rng = random.Random(seed)
+    pools = [[i for i, r in enumerate(data.rows) if r['source'] == source] for source in ['gid', 'oem']]
+    if min(map(len, pools)) < images // 2:
+        raise ValueError('Insufficient training images to balance both calibration sources')
+    indices = rng.sample(pools[0], images // 2) + rng.sample(pools[1], images // 2)
+    rng.shuffle(indices)
+    chosen = [{'source': data.rows[i]['source'], 'id': data.rows[i]['id']} for i in indices]
+    val = torch.utils.data.ConcatDataset([PartialOEM(im.partitions(oem)[1]), GIDData([r for r in state['records'] if r['fold'] == 'val'])])
+    loader = torch.utils.data.DataLoader(val, batch_size=8, num_workers=2, persistent_workers=True, pin_memory=device.type == 'cuda')
+    before = t.seg_confusion(model, loader, device, 6)
+    original = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    calibration = torch.utils.data.DataLoader(torch.utils.data.Subset(data, indices), batch_size=8, num_workers=2, pin_memory=device.type == 'cuda')
+    update_bn(calibration, model, device=device)
+    after = t.seg_confusion(model, loader, device, 6)
+    improved = after['mean_iou'] > before['mean_iou'] + 1e-4
+    metadata = dict(meta); metadata['training_config'] = dict(meta.get('training_config', {}))
+    metadata['normalization_parent'] = parent_filename
+    metadata['training_config'].update(normalization_correction='balanced_training_statistics', normalization_calibration_images=images,
+        normalization_seed=seed, normalization_indices_sha256=hashlib.sha256(json.dumps(chosen, sort_keys=True).encode()).hexdigest())
+    if not improved:
+        model.load_state_dict(original)
+    test = torch.utils.data.ConcatDataset([PartialOEM(im.partitions(oem)[2]), GIDData([r for r in state['records'] if r['fold'] == 'test'])])
+    comparison = t.seg_confusion(model, torch.utils.data.DataLoader(test, batch_size=8, num_workers=2, pin_memory=device.type == 'cuda'), device, 6)
+    path = t.record_checkpoint('segmentation', model, metadata, after['mean_iou'], deploy=False) if improved else t.MODELS / parent_filename
+    report = {'checkpoint': path.name, 'parent': parent_filename, 'improved_validation': improved, 'calibration_ids': chosen,
+              'reference_review': 'pending', 'retention_scene': retention, 'validation_before': before, 'validation_after': after,
+              'heldout': comparison, 'meta': metadata if improved else meta, 'protocol': '384 balanced training-source images by default; no labels used by BN update'}
+    target = t.RESULTS / 'landuse_calibration_report.json'; target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(report, indent=2))
+    mlflow = t.configure_tracking('segmentation')
+    with mlflow.start_run(run_name='landuse_balanced_bn_calibration'):
+        mlflow.set_tag('role', 'normalization_calibration_not_training')
+        mlflow.log_params({'parent': parent_filename, 'calibration_images': images, 'seed': seed, 'source_balance': 'equal GID and OEM training images'})
+        mlflow.log_metrics({'validation_before': before['mean_iou'], 'validation_after': after['mean_iou'], 'comparison_miou': comparison['mean_iou']})
+        mlflow.log_artifact(str(target), 'evaluation')
+        if improved:
+            mlflow.log_artifact(str(path), 'model')
+    print('CALIBRATION_COMPLETE', path.name, 'validation', before['mean_iou'], '->', after['mean_iou'], 'comparison', comparison['mean_iou'], flush=True)
+
+
+class ResolutionStress(torch.utils.data.Dataset):
+    """Reduce RGB detail while leaving independent reference geometry untouched."""
+    def __init__(self, data, indices=None, side=160):
+        self.data = data
+        self.indices = list(range(len(data))) if indices is None else list(indices)
+        self.side = side
+    def __len__(self):
+        return len(self.indices)
+    def __getitem__(self, i):
+        image, target = self.data[self.indices[i]]
+        size = image.shape[-2:]
+        low = torch.nn.functional.interpolate(image[None], size=(self.side, self.side), mode='bilinear', align_corners=False, antialias=True)
+        image = torch.nn.functional.interpolate(low, size=size, mode='bilinear', align_corners=False)[0]
+        return image, target
+
+
+def robust_fit(parent_filename, epochs=3, batch=8, resume=False):
+    import pipeline as registry_io
+    if epochs < 1 or batch < 1 or parent_filename not in {r['file'] for r in registry_io.read_registry().get('segmentation', [])}:
+        raise ValueError('Robustness training requires positive epochs/batch and a registered parent')
+    t.seed_all(); device = t.device_name()
+    model, parent_meta = t.build_from_checkpoint(t.MODELS / parent_filename, device)
+    state, oem, _ = datasets()
+    if parent_meta.get('taxonomy') != 'hierarchical-landuse-v1' or parent_meta['class_codes'] != CODES:
+        raise ValueError('Robustness training requires the six-heading land-use model')
+    if (parent_meta['gid_revision'], parent_meta['dataset_revision']) != (state['revision'], oem['revision']) or not set(parent_meta['gid_scenes']) <= set(state['scenes']):
+        raise ValueError('Robustness source snapshot changed or removed a parent scene')
+    if any(not name.startswith('train/') for name in set(state['scenes'])-set(parent_meta['gid_scenes'])):
+        raise ValueError('New evaluation scenes require a separately versioned protocol')
+    if len(state['scenes']) != state.get('expected_scenes'):
+        raise ValueError('Finish source preparation before robustness training')
+    policy = json.loads((ROOT / 'refinement_split.json').read_text())
+    if policy['gid_revision'] != state['revision']:
+        raise ValueError('Robustness retention revision mismatch')
+    state, retention = refinement_state(state, policy['retention_scene'])
+    train_data = NativeLandUse(state['records'], oem, low_resolution=True)
+    parts = im.partitions(oem)
+    val_rows = [r for r in state['records'] if r['fold'] == 'val']
+    val_data = torch.utils.data.ConcatDataset([PartialOEM(parts[1]), GIDData(val_rows)])
+    rng = random.Random(42)
+    tree = [i for i,r in enumerate(val_rows) if r['counts'][4] >= 1000]
+    if not tree:
+        raise ValueError('Resolution validation requires known forest references')
+    chosen_gid = rng.sample(tree, min(8, len(tree)))
+    chosen_gid += rng.sample([i for i in range(len(val_rows)) if i not in chosen_gid], 96-len(chosen_gid))
+    stress_indices = rng.sample(list(range(len(parts[1]))), 96) + [len(parts[1])+i for i in chosen_gid]
+    stress_data = ResolutionStress(val_data, stress_indices)
+    def loader(data, training=False):
+        return torch.utils.data.DataLoader(data, batch_size=batch, shuffle=training, num_workers=2, persistent_workers=True, pin_memory=device.type=='cuda')
+    train_loader, val_loader, stress_loader = loader(train_data, True), loader(val_data), loader(stress_data)
+    baseline = t.seg_confusion(model, val_loader, device, 6)
+    baseline_stress = t.seg_confusion(model, stress_loader, device, 6)
+    best_score = .7*baseline['mean_iou']+.3*baseline_stress['mean_iou']
+    best_native, best_stress = baseline['mean_iou'], baseline_stress['mean_iou']
+    best_epoch = 0; best_state = {k:v.detach().cpu().clone() for k,v in model.state_dict().items()}
+    print('ROBUST_BASELINE', json.dumps({'native':best_native,'stress':best_stress,'selection':best_score}), flush=True)
+    # Preserve a stable normalization profile while learning invariance to reduced detail.
+    model.freeze_batch_norm = True
+    counts = np.array([r['counts'] for r in state['records'] if r['fold']=='train']).sum(0)
+    for row in parts[0]:
+        for source,target in enumerate(OEM_TO_ROOT.tolist(),1):
+            if target != 255: counts[target] += row['counts'][source]
+    if (counts < 1000).any(): raise ValueError('A training category lacks supervision')
+    weights = np.sqrt(counts.sum()/np.maximum(counts,1)); weights = np.clip(weights/weights.mean(),.4,3)
+    criterion = PartialLandUseLoss(torch.tensor(weights,device=device,dtype=torch.float32))
+    opt = torch.optim.AdamW(model.parameters(),lr=1e-5,weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt,T_max=epochs)
+    scaler = t.new_scaler(device.type=='cuda')
+    signature = hashlib.sha256(json.dumps([state['revision'],oem['revision'],sorted(state['scenes']),retention,stress_indices,parent_filename,epochs,batch,'low-resolution-v1']).encode()).hexdigest()
+    target = t.MODELS/'landuse_robust_resume.pt'; history=[]; start=0
+    if resume and target.exists():
+        saved=torch.load(target,map_location='cpu',weights_only=True)
+        if saved['signature'] != signature: raise ValueError('Robustness resume protocol mismatch')
+        model.load_state_dict(saved['model']);opt.load_state_dict(saved['optimizer']);scheduler.load_state_dict(saved['scheduler']);scaler.load_state_dict(saved['scaler'])
+        start,history,best_state,best_score,best_native,best_stress,best_epoch=[saved[k] for k in ['epoch','history','best_model','best_score','best_native','best_stress','best_epoch']]
+    for epoch in range(start,epochs):
+        loss=t.train_epoch(model,train_loader,opt,device,scaler,criterion,seg=True)
+        native=t.seg_confusion(model,val_loader,device,6)['mean_iou']
+        stress=t.seg_confusion(model,stress_loader,device,6)['mean_iou']
+        score=.7*native+.3*stress
+        if not all(np.isfinite(v) for v in [loss,native,stress,score]):raise ValueError('Non-finite robustness result')
+        scheduler.step();history.append({'epoch':epoch+1,'loss':loss,'val_mean_iou':native,'stress_val_mean_iou':stress,'selection_score':score})
+        print('ROBUST_EPOCH',epoch+1,'native',round(native,4),'stress',round(stress,4),'selection',round(score,4),flush=True)
+        if score > best_score+1e-4:
+            best_score,best_native,best_stress,best_epoch=score,native,stress,epoch+1
+            best_state={k:v.detach().cpu().clone() for k,v in model.state_dict().items()}
+        payload={'model':model.state_dict(),'best_model':best_state,'optimizer':opt.state_dict(),'scheduler':scheduler.state_dict(),'scaler':scaler.state_dict(),
+                 'signature':signature,'epoch':epoch+1,'history':history,'best_score':best_score,'best_native':best_native,'best_stress':best_stress,'best_epoch':best_epoch}
+        temp=target.with_suffix('.tmp');torch.save(payload,temp);temp.replace(target)
+        t.save_rows(t.RESULTS/'landuse_robust_history.csv',history)
+    model.load_state_dict(best_state)
+    test_data=torch.utils.data.ConcatDataset([PartialOEM(parts[2]),GIDData([r for r in state['records'] if r['fold']=='test'])])
+    comparison=t.seg_confusion(model,loader(test_data),device,6)
+    stress_comparison=t.seg_confusion(model,loader(ResolutionStress(test_data)),device,6)
+    metadata=dict(parent_meta)
+    metadata.update(gid_scenes=sorted(state['scenes']),updated_from=parent_filename,freeze_batch_norm=True,inference_tile=512)
+    metadata['dataset_fingerprint']=hashlib.sha256(json.dumps([state['revision'],oem['revision'],sorted(state['scenes'])]).encode()).hexdigest()
+    metadata['training_config']={'epochs_completed':len(history),'selected_epoch':best_epoch,'batch':batch,'lr':1e-5,'train_samples':len(train_data),'native_resolution':512,
+       'low_resolution_augmentation':'50% RGB downsample to 128/192/256/384 then bilinear upsample; masks unchanged','freeze_batch_norm':True,
+       'retention_scene':retention,'retention_previously_seen_by_parent':True,'selection_rule':'0.7 native validation IoU + 0.3 resolution-stress validation IoU',
+       'stress_validation_samples':len(stress_data),'stress_input_side':160,'stress_indices':stress_indices,'partial_label_policy':'canopy set + rangeland set; weight 0.25'}
+    path=t.record_checkpoint('segmentation',model,metadata,best_native,deploy=False)
+    report={'checkpoint':path.name,'meta':metadata,'baseline_validation':baseline,'baseline_stress_validation':baseline_stress,'best_validation_miou':best_native,
+            'best_stress_validation_miou':best_stress,'best_selection_score':best_score,'heldout':comparison,'heldout_stress':stress_comparison,
+            'split_sizes':[len(train_data),len(val_data),len(test_data)],'reference_review':'pending'}
+    (t.RESULTS/'landuse_robust_report.json').write_text(json.dumps(report,indent=2))
+    mlflow=t.configure_tracking('segmentation')
+    with mlflow.start_run(run_name='landuse_low_resolution_robustness'):
+        mlflow.log_params({k:v for k,v in metadata['training_config'].items() if k!='stress_indices'})
+        mlflow.log_metrics({'native_validation_miou':best_native,'stress_validation_miou':best_stress,'comparison_miou':comparison['mean_iou'],'stress_comparison_miou':stress_comparison['mean_iou']})
+        mlflow.log_artifact(str(path),'model');mlflow.log_artifact(str(t.RESULTS/'landuse_robust_report.json'),'evaluation')
+    print('ROBUST_TRAINING_COMPLETE',path.name,'comparison',comparison['mean_iou'],'stress',stress_comparison['mean_iou'],flush=True)
+
+
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(); parser.add_argument('action', choices=['prepare', 'fine-masks', 'train'])
+    parser = argparse.ArgumentParser(); parser.add_argument('action', choices=['prepare', 'fine-masks', 'train', 'calibrate', 'robust'])
     parser.add_argument('--epochs', type=int, default=8); parser.add_argument('--batch', type=int, default=8)
     parser.add_argument('--patience', type=int, default=3)
     parser.add_argument('--train-per-worker', type=int, default=2)
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--refine', action='store_true', help='Continue the selected land-use model at native 512-pixel resolution')
     parser.add_argument('--parent', help='Registered checkpoint filename to refine without changing the active dashboard model')
+    parser.add_argument('--calibration-images', type=int, default=384)
     args = parser.parse_args()
     if args.action == 'prepare':
         prepare(args.train_per_worker)
+    elif args.action == 'robust':
+        robust_fit(args.parent, args.epochs, args.batch, args.resume)
+    elif args.action == 'calibrate':
+        calibrate(args.parent, args.calibration_images)
     elif args.action == 'fine-masks':
         preserve_fine_masks()
     else:

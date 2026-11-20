@@ -213,3 +213,67 @@ class PartialSupervisionTests(unittest.TestCase):
         self.assertTrue((scores.grad[:,0,:,0]<0).all())
         self.assertTrue((scores.grad[:,5,:,0]<0).all())
         self.assertTrue((scores.grad[:,1,:,0]>0).all())
+
+
+
+class CalibrationInputTests(unittest.TestCase):
+    def test_calibration_disables_random_augmentation_and_preserves_alignment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            Image.new('RGB',(512,512),'green').save(root/'train.jpg')
+            mask=np.zeros((512,512),dtype='uint8');mask[:,255]=3
+            Image.fromarray(mask).save(root/'train.png')
+            with patch.object(landuse,'ROOT',root),patch.object(t,'DATA',root/'data'),patch.object(im,'partitions',return_value=([],[],[])),patch.object(landuse.random,'random',side_effect=AssertionError('Calibration must not jitter or flip')):
+                image,target=landuse.NativeLandUse([{'id':'train','fold':'train'}],{},training=False)[0]
+                self.assertEqual(tuple(image.shape),(3,512,512))
+                self.assertTrue((target[:,255]==3).all())
+                self.assertTrue((target[:,254]==0).all())
+
+
+class OverlayMeaningTests(unittest.TestCase):
+    def test_other_and_abstained_pixels_have_distinct_colors(self):
+        image=Image.new('RGB',(2,1))
+        mask=np.zeros((1,2),dtype='uint8')
+        _,colors,valid=t.render_overlay(image,mask,[130],np.array([[1.,0.]]),.4)
+        pixels=np.asarray(colors)
+        np.testing.assert_array_equal(pixels[0,0],[185,172,151])
+        np.testing.assert_array_equal(pixels[0,1],[116,123,137])
+        self.assertEqual(valid.tolist(),[[True,False]])
+
+
+class ResolutionRobustnessTests(unittest.TestCase):
+    def test_stress_reduces_image_detail_without_changing_reference_mask(self):
+        x=torch.zeros(1,3,512,512);x[:,:,:,255]=1
+        y=torch.zeros(1,512,512,dtype=torch.long);y[:,:,255]=3
+        data=torch.utils.data.TensorDataset(x,y)
+        blurred,mask=landuse.ResolutionStress(data,side=160)[0]
+        self.assertEqual(tuple(blurred.shape),(3,512,512))
+        self.assertLess(float(blurred.max()),.8)
+        torch.testing.assert_close(mask,y[0])
+
+    def test_training_degradation_preserves_one_pixel_reference_roads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            pixels=np.zeros((512,512,3),dtype='uint8');pixels[:,255]=255
+            Image.fromarray(pixels).save(root/'train.jpg',quality=95)
+            labels=np.zeros((512,512),dtype='uint8');labels[:,255]=3
+            Image.fromarray(labels).save(root/'train.png')
+            with patch.object(landuse,'ROOT',root),patch.object(t,'DATA',root/'data'),patch.object(im,'partitions',return_value=([],[],[])),patch.object(landuse.random,'random',side_effect=[0.,1.,1.]),patch.object(landuse.random,'choice',return_value=128),patch.object(landuse.random,'randint',return_value=0),patch.object(landuse.transforms,'ColorJitter',return_value=lambda image:image):
+                image,mask=landuse.NativeLandUse([{'id':'train','fold':'train'}],{},low_resolution=True)[0]
+                restored=image*torch.tensor(t.STD)[:,None,None]+torch.tensor(t.MEAN)[:,None,None]
+                self.assertLess(float(restored.max()),.8)
+                self.assertTrue((mask[:,255]==3).all())
+                self.assertEqual(int((mask==3).sum()),512)
+
+    def test_frozen_batch_statistics_keep_affine_and_convolution_learning(self):
+        for frozen in [False,True]:
+            model=nn.Sequential(nn.Conv2d(3,2,1,bias=False),nn.BatchNorm2d(2))
+            model.freeze_batch_norm=frozen
+            old=model[0].weight.detach().clone()
+            loader=torch.utils.data.DataLoader(torch.utils.data.TensorDataset(torch.rand(2,3,8,8),torch.zeros(2,8,8,dtype=torch.long)),batch_size=2)
+            opt=torch.optim.SGD(model.parameters(),lr=.01)
+            loss=t.train_epoch(model,loader,opt,torch.device('cpu'),t.new_scaler(False),nn.CrossEntropyLoss(),seg=True)
+            self.assertTrue(np.isfinite(loss))
+            self.assertEqual(int(model[1].num_batches_tracked),0 if frozen else 1)
+            self.assertTrue(model[1].weight.requires_grad)
+            self.assertFalse(torch.equal(old,model[0].weight))
