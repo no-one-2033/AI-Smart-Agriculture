@@ -100,3 +100,78 @@ Model checkpoints, dataset pointers, parent metadata and the local deployment re
 ## Practical limits
 
 The segmentation source is Norway, dominated by trees, with only 49 snow/ice pixels and 1,626 shrubland pixels in the entire source. Image-level splits do not guarantee independence between neighboring scenes. No Egypt-specific geographic holdout, rare-class generalization, soil suitability, production deployment, off-device DVC remote or CI deployment has been established. Live adapter tests use isolated directories so reimported EuroSAT examples cannot contaminate the actual model-update dataset.
+
+## Additional CUDA training and resolution robustness - 2026-11-20
+
+# Local CUDA training results
+
+The selected local dashboard model is `segmentation_20261120_153230_341005.pt`. It is experimental, and no production acceptance or remote model deployment is claimed.
+
+Seventeen additional segmentation training epochs were actually completed on the RTX 4050: six native-resolution epochs, eight expanded-data epochs and three small-image robustness epochs. Calibration was a separate forward-only operation, not additional training.
+
+## Measured comparison
+
+All native scores below use the same 979 previously used comparison images. Reduced-detail scores use those same images downsampled to 160 pixels and enlarged back to 512, with the original reference geometry unchanged. Higher IoU is better. These correlated, previously used diagnostics are not a fresh acceptance test.
+
+| Model | Native mean IoU | Reduced-detail mean IoU |
+|---|---:|---:|
+| Before this training | 0.566 | 0.479 |
+| Native-resolution specialist | 0.663 | 0.353 |
+| Expanded-data run | 0.615 | Not run |
+| Expanded run + balanced normalization | 0.640 | Not run |
+| Small-image robustness (selected) | 0.614 | 0.570 |
+
+The native specialist remains available for detailed imagery. It was not chosen as the small-upload default because its reduced-detail score fell to 0.353. Larger-data runs were retained as experiments rather than automatically replacing a stronger model.
+
+## Categories on the native comparison set
+
+| Category | Before | Selected small-image model |
+|---|---:|---:|
+| Agriculture | 0.805 | 0.821 |
+| Water | 0.509 | 0.577 |
+| Urban | 0.805 | 0.812 |
+| Roads | 0.550 | 0.591 |
+| Trees | 0.633 | 0.771 |
+| Other | 0.093 | 0.112 |
+
+## Data and code changes
+
+- Prepared 17 additional GID training-source scenes, bringing the cache to 37 scenes and 7,130 tiles. This covers 33 of the mirror’s 100 training scenes; one is reserved for forest retention, leaving 32 GID training scenes. It is not the full source corpus.
+- Combined 8,644 training tiles with existing OpenEarthMap replay. Kept 1,007 validation tiles and 979 comparison tiles separate. A whole forest-containing scene was reserved because the original validation fold had no labeled Trees pixels. The parent had previously seen that scene, so it is a retention check, not new unseen evidence.
+- Preserved native 512-pixel geometry and added mixed-resolution RGB augmentation without resizing reference masks. The robustness model keeps normalization statistics fixed while convolution and affine weights learn.
+- Added conservative partial-label supervision for ambiguous canopy/rangeland. It penalizes incompatible classes without turning unknown use into a fabricated forest or crop label.
+- Made balanced-source normalization recalibration reproducible through `landuse.py calibrate`; restoring old statistics outright was tested and performed worse.
+- Separated Other (tan) from model Uncertain (gray), which previously shared a color. This fixes presentation only and does not change class counts.
+
+Robustness selection used 70% native validation IoU and 30% reduced-detail validation IoU on a fixed 192-image validation subset. Epoch 2 was selected. These are engineering research choices, not independently approved acceptance thresholds.
+
+## Supplied image and release limits
+
+The source, location, sensor and ground resolution of the supplied 235 × 151 image remain unknown. It was protected from training and kept as an unscored challenge. `training-before-after.png` shows actual model outputs, not reference labels. The small-image model reduces the conspicuous vegetation/water confusion in this example, but field/building boundaries and other remaining assignments still require review. No accuracy or true land-area percentage is assigned to that image.
+
+The fixed 30-case diagnostic score for the selected model is 0.758 mean IoU. Its acceptance gate remains **FAIL**:
+
+- Reference annotations have not been independently reviewed
+- Diagnostic data has already influenced development; a new unseen acceptance set is required
+- At least one main category is missing or below its provisional IoU target
+
+The ten requested subcategories remain image-level classifier outputs; this work does not establish pixel-level subtype accuracy. Agriculture includes herbaceous vegetation under the requested hierarchy and is not synonymous with cultivated acreage.
+
+## Verification and rollback
+
+- 48 unit tests passed locally, including real parameter updates, frozen normalization statistics, reference alignment, partial-label gradients, replay/rollback, abstention accounting and dashboard startup.
+- Both main CUDA runs, the robustness run and calibration are recorded in local MLflow with their measured metrics and model artifacts.
+- An actual local registry rollback round trip was run: new candidate → previous version → new candidate. Original and intermediate checkpoints were retained.
+- The expanded dataset and earlier checkpoints were versioned and pushed to the existing local DVC backup; per-added-scene image/mask samples and backup checksums were verified. Final model and evaluation backups were pushed and checksum-verified: seven model/registry/resume files and five evaluation files were checked against the remote. The dashboard startup/default-selection check passed, and its live health endpoint returned ok. GitHub-run evidence is saved separately.
+- This DVC remote is on the same PC. It is not an off-device backup. GitHub receives code, documentation and DVC pointers; model weights and the user photo remain local.
+
+## Reproduce the selected training configuration
+
+Restore the private data and model files through the configured DVC remote, then run from the project:
+
+```powershell
+.venv\Scripts\python.exe landuse.py robust --parent segmentation_20261120_083901_035113.pt --epochs 3 --batch 8
+.venv\Scripts\python.exe evaluate.py run --checkpoint segmentation_20261120_153230_341005.pt
+```
+
+Keep the pinned retention policy and source revisions. Resume uses the same parent/epochs/batch plus `--resume`. A fresh, independently reviewed set of representative target-domain imagery is still needed before declaring the system ready.

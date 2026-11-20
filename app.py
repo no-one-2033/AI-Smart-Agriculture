@@ -36,6 +36,11 @@ def available(kind):
 
 
 def segmentation_label(entry):
+    if entry.get('display_name') and entry.get('comparison_miou') is not None:
+        detail = f"native overlap {entry['comparison_miou']:.3f}"
+        if entry.get('resolution_stress_miou') is not None:
+            detail += f" / reduced-detail {entry['resolution_stress_miou']:.3f}"
+        return f"{entry['display_name']} | {detail}"
     source = entry.get('dataset') or ''
     label = ('Experimental land-use model' if source.startswith('snchen1230/GID-15') else
              'Broader road-aware model' if source.startswith('EVER-Z/open_earth_map') else 'Legacy Norway model')
@@ -91,6 +96,8 @@ with t1:
         entry = st.selectbox('Segmentation model version', seg_options,
                              format_func=segmentation_label)
         st.caption('Validation scores from different datasets are not directly comparable.')
+        if entry.get('quality_status') == 'experimental':
+            st.caption('Independent acceptance review is pending. Reduced-detail scores use downsampled benchmark images, not this upload.')
         uploader = st.file_uploader('Upload satellite imagery', type=['png', 'jpg', 'jpeg', 'tif', 'tiff', 'bmp'], key='seg_upload')
         alpha = st.slider('Overlay opacity', 0.1, 1.0, 0.58, 0.05)
         threshold = st.slider('Minimum pixel confidence', 0.0, 0.95, 0.40, 0.05)

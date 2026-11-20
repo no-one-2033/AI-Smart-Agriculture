@@ -63,9 +63,9 @@ def promote(kind, filename):
         raise ValueError(f'Unknown model version: {filename}')
     previous = reg.get('production', {}).get(kind)
     reg.setdefault('production', {})[kind] = filename
-    reg.setdefault('deployments', []).append({'time': utc(), 'task': kind, 'previous': previous, 'version': filename})
+    reg.setdefault('deployments', []).append({'time': utc(), 'task': kind, 'previous': previous, 'version': filename, 'scope': 'local_registry_selection'})
     write_registry(reg)
-    print(f'Production {kind}: {filename} (was {previous})')
+    print(f'Selected local {kind} model: {filename} (was {previous})')
 
 
 def manifest_rows():
