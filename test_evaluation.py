@@ -103,3 +103,18 @@ class EvaluationRunTests(unittest.TestCase):
                 report=json.loads((t.RESULTS/'diagnostic_evaluation.json').read_text())
                 self.assertEqual(report['metrics']['mean_iou'],1)
                 self.assertFalse(report['release_gate']['passed'])
+
+
+class ExplicitCandidateTests(unittest.TestCase):
+    def test_unregistered_checkpoint_is_rejected_before_loading(self):
+        import json,tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import train as t
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/'registry.json').write_text(json.dumps({'production':{'segmentation':'parent.pt'},'segmentation':[{'file':'parent.pt'}]}))
+            with patch.object(e,'load_verified_manifest',return_value={}),patch.object(t,'MODELS',root),patch.object(t,'build_from_checkpoint') as build:
+                with self.assertRaises(ValueError):
+                    e.run('../unregistered.pt')
+                build.assert_not_called()

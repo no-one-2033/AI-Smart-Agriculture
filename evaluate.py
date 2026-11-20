@@ -185,10 +185,12 @@ def release_gate(report, review_status):
     return {'passed': not reasons, 'reasons': reasons, 'thresholds_are_provisional': True}
 
 
-def run():
+def run(checkpoint=None):
     manifest = load_verified_manifest()
     registry = json.loads((t.MODELS / 'registry.json').read_text())
-    filename = registry['production']['segmentation']
+    if checkpoint is not None and checkpoint not in {entry['file'] for entry in registry.get('segmentation', [])}:
+        raise ValueError('Evaluation checkpoint must be a registered segmentation candidate')
+    filename = checkpoint or registry['production']['segmentation']
     device = t.device_name(); model, meta = t.build_from_checkpoint(t.MODELS / filename, device)
     if meta.get('taxonomy') != 'hierarchical-landuse-v1':
         raise ValueError('This diagnostic protocol requires the six-heading land-use model')
@@ -216,8 +218,9 @@ def run():
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(); parser.add_argument('action', choices=['freeze', 'run'])
+    parser.add_argument('--checkpoint', help='Evaluate a registered candidate without changing the selected dashboard model')
     args = parser.parse_args()
     if args.action == 'freeze':
         value = freeze(); print('FROZEN', len(value['samples']), value['fingerprint'])
     else:
-        run()
+        run(args.checkpoint)

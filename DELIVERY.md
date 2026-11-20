@@ -19,3 +19,5 @@ Model acceptance is separate from code delivery. `python evaluate.py freeze` ver
 Rollback code by running the previous commit-tagged image; retain the previous mounted model registry/checkpoints separately. DVC local C: backup is inaccessible to GitHub-hosted runners, intentionally. Hosted deployment and remote model delivery require a chosen hosting destination and private artifact storage before adding production CD.
 
 References: [GitHub image publishing](https://docs.github.com/en/actions/tutorials/publish-packages/publish-docker-images), [workflow security](https://docs.github.com/en/actions/reference/security/secure-use).
+
+Use `python evaluate.py run --checkpoint CHECKPOINT_FILENAME` to evaluate a registered experimental candidate without changing the active dashboard model. Each diagnostic report records the checkpoint and its SHA-256; keep earlier reports when comparing candidates. The fixed diagnostic set still cannot authorize production release.
