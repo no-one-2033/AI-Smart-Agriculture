@@ -138,7 +138,7 @@ class NativeTrainingTests(unittest.TestCase):
                 self.assertEqual(tuple(mask.shape),(512,512))
                 self.assertEqual(int((mask==3).sum()),512)
 
-    def test_native_source_mapping_keeps_unknowns_and_roads(self):
+    def test_native_source_mapping_keeps_partial_canopy_and_roads(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             Image.new('RGB',(512,512)).save(root/'oem.jpg')
@@ -147,7 +147,7 @@ class NativeTrainingTests(unittest.TestCase):
             with patch.object(im,'CACHE',root), patch.object(t,'DATA',root/'data'), patch.object(im,'partitions',return_value=([{'id':'oem'}],[],[])):
                 _,mask=landuse.NativeLandUse([],{})[0]
                 self.assertEqual(int((mask==3).sum()),512)
-                self.assertEqual(int((mask==255).sum()),512*511)
+                self.assertEqual(int((mask==6).sum()),512*511)
 
 
 class RetentionSplitTests(unittest.TestCase):
@@ -189,3 +189,27 @@ class PinnedRetentionTests(unittest.TestCase):
         result,scene=landuse.refinement_state({'records':rows},'old-forest')
         self.assertEqual(scene,'old-forest')
         self.assertEqual([r['fold'] for r in result['records']],['val','train'])
+
+
+class PartialSupervisionTests(unittest.TestCase):
+    def test_ambiguous_canopy_penalizes_water_without_forcing_forest(self):
+        scores=torch.zeros(1,6,2,2,requires_grad=True)
+        target=torch.full((1,2,2),6,dtype=torch.long)
+        loss=landuse.PartialLandUseLoss(torch.ones(6))(scores,target)
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+        self.assertTrue((scores.grad[:,1]>0).all())
+        self.assertTrue((scores.grad[:,3]>0).all())
+        for label in [0,2,4,5]:
+            self.assertTrue((scores.grad[:,label]<0).all())
+
+    def test_unknowns_have_zero_gradient_and_rangeland_preserves_allowed_set(self):
+        scores=torch.zeros(1,6,2,2,requires_grad=True)
+        target=torch.tensor([[[7,255],[7,255]]])
+        loss=landuse.PartialLandUseLoss(torch.ones(6))(scores,target)
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+        self.assertTrue((scores.grad[:,:,:,1]==0).all())
+        self.assertTrue((scores.grad[:,0,:,0]<0).all())
+        self.assertTrue((scores.grad[:,5,:,0]<0).all())
+        self.assertTrue((scores.grad[:,1,:,0]>0).all())

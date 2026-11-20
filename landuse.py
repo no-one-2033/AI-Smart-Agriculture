@@ -297,6 +297,28 @@ def refinement_state(state, retention_scene=None):
     return dict(state, records=records), scene
 
 
+class PartialLandUseLoss(nn.Module):
+    """Source-only set supervision for ambiguous cover, without inventing a functional-use label."""
+    def __init__(self, weights):
+        super().__init__()
+        self.hard = im.BalancedLoss(weights)
+    def forward(self, scores, target):
+        known = target < 6
+        hard_target = torch.where(known, target, 255)
+        loss = self.hard(scores, hard_target) if known.any() else scores.float().sum() * 0
+        log_probs = scores.float().log_softmax(1)
+        terms = []
+        # Canopy can occur in agricultural, urban, forest or other use, but is not water/road surface.
+        # Rangeland is herbaceous vegetation (Agriculture in the requested hierarchy) or Other.
+        for sentinel, allowed in [(6, [0, 2, 4, 5]), (7, [0, 5])]:
+            mask = target == sentinel
+            if mask.any():
+                terms.append(-torch.logsumexp(log_probs[:, allowed], dim=1)[mask])
+        if terms:
+            loss = loss + .25 * torch.cat(terms).mean()
+        return loss
+
+
 class NativeLandUse(torch.utils.data.Dataset):
     """Train at the same 512-pixel context used by validation and deployment."""
     def __init__(self, gid, oem):
@@ -331,10 +353,10 @@ class NativeLandUse(torch.utils.data.Dataset):
         if row['source'] == 'oem':
             if not set(np.unique(labels)) <= set(range(9)):
                 raise ValueError('Invalid OpenEarthMap label codes')
-            labels = np.array([255, 5, 255, 2, 3, 255, 1, 0, 2], dtype='uint8')[labels]
+            labels = np.array([255, 5, 7, 2, 3, 6, 1, 0, 2], dtype='uint8')[labels]
         if image.size != (512, 512) or labels.shape != (512, 512):
             raise ValueError('Native refinement requires aligned 512-pixel tiles')
-        if not set(np.unique(labels)) <= {0, 1, 2, 3, 4, 5, 255}:
+        if not set(np.unique(labels)) <= {0, 1, 2, 3, 4, 5, 6, 7, 255}:
             raise ValueError('Invalid land-use label codes')
         mask = Image.fromarray(labels.astype('uint8'))
         if random.random() < .5:
@@ -415,7 +437,8 @@ def fit(epochs=8, batch=8, resume=False, patience=3, refine=False, parent_filena
     weights = np.sqrt(counts.sum() / np.maximum(counts, 1)); weights = np.clip(weights / weights.mean(), .4, 3)
     if (counts < 1000).any():
         raise RuntimeError(f'Insufficient supervised training pixels for a main category: {counts.tolist()}')
-    criterion = im.BalancedLoss(torch.tensor(weights, device=device, dtype=torch.float32))
+    criterion_class = PartialLandUseLoss if refine else im.BalancedLoss
+    criterion = criterion_class(torch.tensor(weights, device=device, dtype=torch.float32))
     loaders = [torch.utils.data.DataLoader(ds, batch_size=batch, shuffle=i == 0, num_workers=2 if i < 2 else 0,
                persistent_workers=i < 2, pin_memory=True) for i, ds in enumerate(data)]
     history, best, best_state, stale, start = [], -1., None, 0, 0
@@ -429,7 +452,7 @@ def fit(epochs=8, batch=8, resume=False, patience=3, refine=False, parent_filena
         saved = torch.load(target, map_location='cpu', weights_only=True)
         if (saved['gid_revision'], saved['oem_revision'], saved['gid_scenes']) != (state['revision'], oem['revision'], sorted(state['scenes'])):
             raise RuntimeError('Resume source snapshot mismatch')
-        if saved.get('retention_scene') != retention_scene or saved.get('parent', previous) != previous or saved.get('native', False) != refine:
+        if saved.get('partial_labels', False) != refine or saved.get('retention_scene') != retention_scene or saved.get('parent', previous) != previous or saved.get('native', False) != refine:
             raise ValueError('Resume training protocol/parent mismatch')
         model.load_state_dict(saved['model']); opt.load_state_dict(saved['optimizer'])
         scheduler.load_state_dict(saved['scheduler']); scaler.load_state_dict(saved['scaler'])
@@ -450,7 +473,7 @@ def fit(epochs=8, batch=8, resume=False, patience=3, refine=False, parent_filena
                    'scheduler': scheduler.state_dict(), 'scaler': scaler.state_dict(), 'epoch': epoch + 1,
                    'history': history, 'best': best, 'gid_revision': state['revision'], 'oem_revision': oem['revision']}
         payload['stale'] = stale; payload['gid_scenes'] = sorted(state['scenes'])
-        payload['parent'] = previous; payload['native'] = refine; payload['retention_scene'] = retention_scene
+        payload['parent'] = previous; payload['native'] = refine; payload['retention_scene'] = retention_scene; payload['partial_labels'] = refine
         temp = target.with_suffix('.tmp')
         torch.save(payload, temp); temp.replace(target)
         t.save_rows(t.RESULTS / ('landuse_native_history.csv' if refine else 'landuse_history.csv'), history)
@@ -468,6 +491,7 @@ def fit(epochs=8, batch=8, resume=False, patience=3, refine=False, parent_filena
         meta['training_config']['retention_previously_seen_by_parent'] = True
         meta['training_config']['added_training_scenes'] = len(added_scenes)
         meta['training_config']['gid_training_scenes'] = len({r['scene'] for r in state['records'] if r['fold'] == 'train'})
+        meta['training_config']['partial_label_policy'] = 'canopy:agriculture/urban/trees/other;rangeland:agriculture/other;weight:0.25'
         meta['inference_tile'] = 512
         meta['training_config']['selected_parent'] = bool(best <= baseline['mean_iou'])
         meta['training_config']['selected_epoch'] = 0 if best <= baseline['mean_iou'] else max(history, key=lambda row: row['val_mean_iou'])['epoch']

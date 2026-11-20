@@ -36,3 +36,5 @@ For new reference annotations, store physical cover and functional use separatel
 ## Existing public references
 
 OpenEarthMap and GID labels are used with explicit conversions. Ambiguous OpenEarthMap canopy/rangeland pixels are ignored for functional land-use scoring. GID garden/crop/meadow labels enter the requested Agriculture grouping. Public references remain source-provided and pending independent review; their presence does not establish correctness for an unfamiliar local scene.
+
+Native refinement now uses conservative partial supervision for ambiguous OpenEarthMap cover. Canopy pixels allow Agriculture, Urban, Trees or Other; rangeland pixels allow Agriculture or Other. A 0.25-weight set loss penalizes incompatible predictions without inventing a single functional-use reference. Unknown reference pixels remain excluded from evaluation. This changes training only; the reporting classes and the frozen reference masks remain unchanged. Resume checkpoints record this loss protocol and reject an incompatible older refinement state.
