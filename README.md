@@ -30,7 +30,7 @@ The PyTorch wheel includes the CUDA runtime needed for these models; a separate 
 
 ## Broader segmentation training and category hierarchy
 
-`improve.py` adds the available 3,500 labeled OpenEarthMap RGB images: roads, agriculture, trees, water, buildings, developed space, rangeland and bare land. The source is pinned to its dataset revision. Source masks use documented IDs 0–8, not ESA WorldCover IDs. Application codes 110 (roads) and 120 (developed space) are explicit extensions, not ESA codes.
+`improve.py` adds the available 3,500 labeled OpenEarthMap RGB images: roads, agriculture, trees, water, buildings, developed space, rangeland and bare land. The source is pinned to its dataset revision. Source masks use documented IDs 0â€“8, not ESA WorldCover IDs. Application codes 110 (roads) and 120 (developed space) are explicit extensions, not ESA codes.
 
 ```powershell
 .venv\Scripts\python.exe improve.py prepare
@@ -56,9 +56,9 @@ The classifier follows the requested hierarchy:
 
 Main classifier scores sum their subcategory probabilities; its displayed subcategory belongs to the selected main category. Segmentation groups its own supported labels into the same five broad headings, retaining **Other** and **Uncertain**. It cannot manufacture pixel labels for annual versus permanent crops, river versus lake, residential versus industrial, or highway versus other roads. Tree canopy can include orchards; it is not automatically equivalent to the classifier's Forest label. Rangeland is not automatically cultivated agricultural land. These distinctions require appropriate labeled examples.
 
-Small uploaded images now resize with preserved aspect ratio before inference and return masks/confidence to their original dimensions. Previously, a 235×151 image was padded with many repeated edge pixels. This fix changes context but does not establish accuracy on unfamiliar imagery.
+Small uploaded images now resize with preserved aspect ratio before inference and return masks/confidence to their original dimensions. Previously, a 235Ã—151 image was padded with many repeated edge pixels. This fix changes context but does not establish accuracy on unfamiliar imagery.
 
-To import independently collected masks encoded in the documented OpenEarthMap 0–8 order, use `--mask-encoding oem`. Do not import the baseline itself as new data. Incremental updates dispatch to the matching revision and taxonomy for the newer model; the older Norway model retains its original evaluation path.
+To import independently collected masks encoded in the documented OpenEarthMap 0â€“8 order, use `--mask-encoding oem`. Do not import the baseline itself as new data. Incremental updates dispatch to the matching revision and taxonomy for the newer model; the older Norway model retains its original evaluation path.
 
 ## Focused land-use adaptation
 
@@ -131,7 +131,7 @@ This PC's DVC remote is a local sibling folder, `DVC-artifacts`. Its absolute pa
 
 See `VALIDATION.md` for the actual commands, results and remaining gaps from this setup. Never infer test success or trained-model quality from feature descriptions alone.
 
-The segmentation dataset contains 790 Norway tiles with raw ESA codes and severe class imbalance. All 790 image/mask dimensions were checked; no mismatches were found. There are only 49 snow/ice pixels and 1,626 shrubland pixels across the entire source. Rare-class performance and transfer to Egyptian land require more representative labeled data.
+The initial baseline segmentation dataset contained 790 Norway tiles with raw ESA codes and severe class imbalance. All 790 image/mask dimensions were checked; no mismatches were found. There are only 49 snow/ice pixels and 1,626 shrubland pixels across the entire source. Rare-class performance and transfer to Egyptian land require more representative labeled data.
 
 Baseline partitions are deterministic image-level splits, not geographic holdouts. Do not reimport the baseline through another source as new training data; cross-source scene duplicates and neighboring geographic tiles can leak across evaluation boundaries. Exact-image deduplication does not establish geographic independence. Source revisions/fingerprints can also change and must be reviewed.
 
@@ -141,7 +141,7 @@ Land-cover segmentation does not predict soil quality or cultivation suitability
 
 Continue the selected six-heading land-use checkpoint with `python landuse.py train --refine --epochs 8 --batch 4 --patience 3`. This keeps 512-pixel imagery and one-pixel mask detail, uses the existing training sources, starts at learning rate 0.00002, preserves the parent checkpoint, and saves a separate resumable candidate. Add `--resume` with the same protocol to recover an interrupted run.
 
-The old validation fold had no forest reference pixels. Refinement therefore reserves one complete forest-containing former training scene for retention validation (5,391 training / 1,007 validation / 979 comparison tiles). The parent already saw this retention scene: it is not a new unseen test. The checkpoint records that scene, and future incremental replay keeps it out of training. Protected diagnostic/challenge images are checked before refinement begins. Original image/mask source files and original source partitions are not rewritten.
+The old validation fold had no forest reference pixels. Refinement therefore reserves one complete forest-containing former training scene for retention validation (initial 20-scene snapshot: 5,391 training / 1,007 validation / 979 comparison tiles; expanded 37-scene snapshot: 8,644 / 1,007 / 979). The parent already saw this retention scene: it is not a new unseen test. The checkpoint records that scene, and future incremental replay keeps it out of training. Protected diagnostic/challenge images are checked before refinement begins. Original image/mask source files and original source partitions are not rewritten.
 
 Early stopping selects by validation mean IoU and retains the parent if no improvement occurs. Candidates remain experimental and are not automatically selected for the dashboard. Compare main-category and road scores before selecting a candidate; the previously used comparison set still cannot establish fresh geographic generalization. Label policy and independent target-domain reference work remain necessary even after more training.
 
