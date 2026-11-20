@@ -120,3 +120,64 @@ class ImprovementTests(unittest.TestCase):
 if __name__ == '__main__':
     torch.set_num_threads(2)
     unittest.main(verbosity=2)
+
+
+class NativeTrainingTests(unittest.TestCase):
+    def test_native_resolution_preserves_one_pixel_roads_and_training_fold(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            pixels=np.zeros((512,512),dtype='uint8'); pixels[:,255]=3
+            Image.new('RGB',(512,512),'green').save(root/'train.jpg')
+            Image.fromarray(pixels).save(root/'train.png')
+            rows=[{'id':'train','fold':'train'},{'id':'never-read-evaluation','fold':'test'}]
+            with patch.object(landuse,'ROOT',root), patch.object(t,'DATA',root/'data'), patch.object(im,'partitions',return_value=([],[],[])):
+                data=landuse.NativeLandUse(rows,{})
+                image,mask=data[0]
+                self.assertEqual(len(data),1)
+                self.assertEqual(tuple(image.shape),(3,512,512))
+                self.assertEqual(tuple(mask.shape),(512,512))
+                self.assertEqual(int((mask==3).sum()),512)
+
+    def test_native_source_mapping_keeps_unknowns_and_roads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            Image.new('RGB',(512,512)).save(root/'oem.jpg')
+            labels=np.full((512,512),5,dtype='uint8');labels[:,255]=4
+            Image.fromarray(labels).save(root/'oem.png')
+            with patch.object(im,'CACHE',root), patch.object(t,'DATA',root/'data'), patch.object(im,'partitions',return_value=([{'id':'oem'}],[],[])):
+                _,mask=landuse.NativeLandUse([],{})[0]
+                self.assertEqual(int((mask==3).sum()),512)
+                self.assertEqual(int((mask==255).sum()),512*511)
+
+
+class RetentionSplitTests(unittest.TestCase):
+    def test_forest_retention_holds_out_entire_scene_without_touching_test(self):
+        state={'records':[
+            {'id':'a','scene':'forest','fold':'train','counts':[2,2,2,2,100001,2]},
+            {'id':'b','scene':'forest','fold':'train','counts':[2,2,2,2,0,2]},
+            {'id':'c','scene':'other','fold':'train','counts':[2,2,2,2,0,2]},
+            {'id':'d','scene':'test','fold':'test','counts':[2,2,2,2,100001,2]}]}
+        result,scene=landuse.refinement_state(state)
+        self.assertEqual(scene,'forest')
+        self.assertEqual([row['fold'] for row in result['records']],['val','val','train','test'])
+        self.assertEqual(state['records'][0]['fold'],'train')
+
+
+class IncrementalRetentionTests(unittest.TestCase):
+    def test_retention_scene_stays_out_of_future_replay_training(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);gid=root/'gid';oem=root/'oem';gid.mkdir();oem.mkdir()
+            state={'revision':'gid','scenes':['forest','other','test'], 'records':[
+                {'id':'a','scene':'forest','fold':'train'},
+                {'id':'b','scene':'forest','fold':'train'},
+                {'id':'c','scene':'other','fold':'train'},
+                {'id':'d','scene':'test','fold':'test'}]}
+            (gid/'manifest.json').write_text(json.dumps(state))
+            (oem/'manifest.json').write_text(json.dumps({'revision':'oem'}))
+            meta={'gid_revision':'gid','dataset_revision':'oem','gid_scenes':state['scenes'],'dataset_fingerprint':'fixture','training_config':{'retention_scene':'forest'}}
+            with patch.object(landuse,'ROOT',gid),patch.object(im,'CACHE',oem),patch.object(im,'partitions',return_value=([],[],[])):
+                _,split,*_=landuse.incremental_data(meta)
+                self.assertEqual(len(split['train']),1)
+                self.assertEqual(len(split['val']),2)
+                self.assertEqual(len(split['test']),1)

@@ -252,6 +252,9 @@ def incremental_data(meta):
     expected = set(meta['gid_scenes'])
     if not expected <= set(state['scenes']):
         raise RuntimeError('A baseline GID scene is missing')
+    retention_scene = meta.get('training_config', {}).get('retention_scene')
+    if retention_scene:
+        state = dict(state, records=[dict(row, fold='val') if row['scene'] == retention_scene else row for row in state['records']])
     parts = im.partitions(oem)
     records, split = [], {}
     for i, fold in enumerate(['train', 'val', 'test']):
@@ -277,25 +280,112 @@ def incremental_data(meta):
     return Raw(), split, {code: code for code in CODES}, CODES, 'land-use application codes'
 
 
-def fit(epochs=8, batch=8, resume=False, patience=3):
+def refinement_state(state):
+    """Reserve a whole existing training scene to check forest retention, not unseen generalization."""
+    totals = {}
+    for row in state['records']:
+        if row['fold'] == 'train':
+            totals.setdefault(row['scene'], np.zeros(6, dtype=np.int64))
+            totals[row['scene']] += np.asarray(row['counts'])
+    eligible = sorted(scene for scene, counts in totals.items() if counts[4] >= 100000)
+    if not eligible:
+        raise ValueError('No forest-containing training scene available for retention validation')
+    scene = min(eligible, key=lambda name: hashlib.sha256(('forest-retention-42:' + name).encode()).hexdigest())
+    records = [dict(row, fold='val') if row['scene'] == scene else dict(row) for row in state['records']]
+    return dict(state, records=records), scene
+
+
+class NativeLandUse(torch.utils.data.Dataset):
+    """Train at the same 512-pixel context used by validation and deployment."""
+    def __init__(self, gid, oem):
+        self.rows = [dict(row, source='gid') for row in gid if row['fold'] == 'train']
+        self.rows += [dict(row, source='oem') for row in im.partitions(oem)[0]]
+        if not self.rows:
+            raise ValueError('No native-resolution training records')
+        protection = t.DATA / 'evaluation' / 'protection.json'
+        protected = set()
+        if protection.exists():
+            value = json.loads(protection.read_text()); fingerprint = value.pop('fingerprint')
+            if hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':')).encode()).hexdigest() != fingerprint:
+                raise ValueError('Evaluation protection metadata changed')
+            import evaluate as evaluation
+            manifest = evaluation.load_verified_manifest()
+            if manifest['fingerprint'] != value['manifest_fingerprint']:
+                raise ValueError('Evaluation protection/manifest mismatch')
+            protected = set(value['pixel_fingerprints'])
+        # Verify exact-image exclusion before workers begin; source folds also exclude test locations.
+        for row in self.rows:
+            cache = ROOT if row['source'] == 'gid' else im.CACHE
+            with Image.open(cache / (row['id'] + '.jpg')) as image:
+                if t.pixel_fingerprint(image) in protected:
+                    raise ValueError('Protected evaluation image appears in native training data')
+    def __len__(self):
+        return len(self.rows)
+    def __getitem__(self, i):
+        row = self.rows[i]
+        cache = ROOT if row['source'] == 'gid' else im.CACHE
+        with Image.open(cache / (row['id'] + '.jpg')) as image, Image.open(cache / (row['id'] + '.png')) as mask:
+            image = image.convert('RGB'); labels = np.asarray(mask).copy()
+        if row['source'] == 'oem':
+            if not set(np.unique(labels)) <= set(range(9)):
+                raise ValueError('Invalid OpenEarthMap label codes')
+            labels = np.array([255, 5, 255, 2, 3, 255, 1, 0, 2], dtype='uint8')[labels]
+        if image.size != (512, 512) or labels.shape != (512, 512):
+            raise ValueError('Native refinement requires aligned 512-pixel tiles')
+        if not set(np.unique(labels)) <= {0, 1, 2, 3, 4, 5, 255}:
+            raise ValueError('Invalid land-use label codes')
+        mask = Image.fromarray(labels.astype('uint8'))
+        if random.random() < .5:
+            image, mask = TF.hflip(image), TF.hflip(mask)
+        if random.random() < .5:
+            image, mask = TF.vflip(image), TF.vflip(mask)
+        turns = random.randint(0, 3)
+        if turns:
+            image, mask = image.rotate(90 * turns), mask.rotate(90 * turns)
+        image = transforms.ColorJitter(.08, .08, .05, .005)(image)
+        return TF.normalize(TF.to_tensor(image), t.MEAN, t.STD), torch.from_numpy(np.asarray(mask, dtype='int64').copy())
+
+
+def fit(epochs=8, batch=8, resume=False, patience=3, refine=False):
     t.seed_all(); device = t.device_name()
     state, oem, data = datasets()
+    retention_scene = None
+    if refine:
+        state, retention_scene = refinement_state(state)
+        original_train, original_val, original_test = im.partitions(oem)
+        data = [None, torch.utils.data.ConcatDataset([PartialOEM(original_val), GIDData([row for row in state['records'] if row['fold'] == 'val'])]), data[2]]
+        data[0] = NativeLandUse(state['records'], oem)
+        counts_check = np.array([row['counts'] for row in state['records'] if row['fold'] == 'val']).sum(0)
+        if (counts_check[:5] < 1000).any():
+            raise ValueError('Refinement validation lacks a main category')
+        print('Forest retention scene (previously seen by parent):', retention_scene, flush=True)
     if len(state['scenes']) != state.get('expected_scenes', 20):
         raise RuntimeError('Finish the requested scene preparation before training')
     print('LANDUSE split sizes:', *map(len, data), flush=True)
-    previous = json.loads((t.RESULTS / 'oem_report.json').read_text())['checkpoint']
-    parent, _ = t.build_from_checkpoint(t.MODELS / previous)
-    model = t.ResNet18UNet(6)
-    compatible = {key: value for key, value in parent.state_dict().items() if value.shape == model.state_dict()[key].shape}
-    model.load_state_dict(compatible, strict=False)
-    # Reuse compatible output filters too, instead of making the new head learn from random weights.
-    with torch.no_grad():
-        for i, indices in enumerate([[6], [5], [2, 7], [3], [4], [0, 1]]):
-            model.head[-1].weight[i].copy_(parent.head[-1].weight[indices].mean(0))
-            model.head[-1].bias[i].copy_(parent.head[-1].bias[indices].mean())
-    del parent
+    t.RESULTS.mkdir(parents=True, exist_ok=True)
+    if refine:
+        previous = json.loads((t.MODELS / 'registry.json').read_text())['production']['segmentation']
+        model, parent_meta = t.build_from_checkpoint(t.MODELS / previous)
+        if parent_meta.get('taxonomy') != 'hierarchical-landuse-v1' or parent_meta['class_codes'] != CODES:
+            raise ValueError('Refinement requires the existing six-category land-use checkpoint')
+        if (parent_meta['gid_revision'], parent_meta['dataset_revision'], sorted(parent_meta['gid_scenes'])) != (state['revision'], oem['revision'], sorted(state['scenes'])):
+            raise ValueError('Refinement source snapshot differs from parent')
+        learning_rate = 2e-5
+    else:
+        previous = json.loads((t.RESULTS / 'oem_report.json').read_text())['checkpoint']
+        parent, _ = t.build_from_checkpoint(t.MODELS / previous)
+        model = t.ResNet18UNet(6)
+        compatible = {key: value for key, value in parent.state_dict().items() if value.shape == model.state_dict()[key].shape}
+        model.load_state_dict(compatible, strict=False)
+        # Reuse compatible output filters too, instead of making the new head learn from random weights.
+        with torch.no_grad():
+            for i, indices in enumerate([[6], [5], [2, 7], [3], [4], [0, 1]]):
+                model.head[-1].weight[i].copy_(parent.head[-1].weight[indices].mean(0))
+                model.head[-1].bias[i].copy_(parent.head[-1].bias[indices].mean())
+        del parent
+        learning_rate = 8e-5
     model.to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=8e-5, weight_decay=1e-4)
+    opt = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
     scaler = t.new_scaler(True)
     # Count only compatible supervised pixels from the training folds.
@@ -311,11 +401,18 @@ def fit(epochs=8, batch=8, resume=False, patience=3):
     loaders = [torch.utils.data.DataLoader(ds, batch_size=batch, shuffle=i == 0, num_workers=2 if i < 2 else 0,
                persistent_workers=i < 2, pin_memory=True) for i, ds in enumerate(data)]
     history, best, best_state, stale, start = [], -1., None, 0, 0
-    target = t.MODELS / 'landuse_resume.pt'
+    baseline = t.seg_confusion(model, loaders[1], device, 6) if refine else None
+    if baseline:
+        best = baseline['mean_iou']
+        best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
+        print('NATIVE_BASELINE', json.dumps(baseline), flush=True)
+    target = t.MODELS / ('landuse_native_resume.pt' if refine else 'landuse_resume.pt')
     if resume and target.exists():
         saved = torch.load(target, map_location='cpu', weights_only=True)
         if (saved['gid_revision'], saved['oem_revision'], saved['gid_scenes']) != (state['revision'], oem['revision'], sorted(state['scenes'])):
             raise RuntimeError('Resume source snapshot mismatch')
+        if saved.get('retention_scene') != retention_scene or saved.get('parent', previous) != previous or saved.get('native', False) != refine:
+            raise ValueError('Resume training protocol/parent mismatch')
         model.load_state_dict(saved['model']); opt.load_state_dict(saved['optimizer'])
         scheduler.load_state_dict(saved['scheduler']); scaler.load_state_dict(saved['scaler'])
         start, history, best, best_state, stale = saved['epoch'], saved['history'], saved['best'], saved['best_model'], saved['stale']
@@ -335,9 +432,10 @@ def fit(epochs=8, batch=8, resume=False, patience=3):
                    'scheduler': scheduler.state_dict(), 'scaler': scaler.state_dict(), 'epoch': epoch + 1,
                    'history': history, 'best': best, 'gid_revision': state['revision'], 'oem_revision': oem['revision']}
         payload['stale'] = stale; payload['gid_scenes'] = sorted(state['scenes'])
+        payload['parent'] = previous; payload['native'] = refine; payload['retention_scene'] = retention_scene
         temp = target.with_suffix('.tmp')
         torch.save(payload, temp); temp.replace(target)
-        t.save_rows(t.RESULTS / 'landuse_history.csv', history)
+        t.save_rows(t.RESULTS / ('landuse_native_history.csv' if refine else 'landuse_history.csv'), history)
         if stale >= patience:
             break
     model.load_state_dict(best_state)
@@ -345,16 +443,19 @@ def fit(epochs=8, batch=8, resume=False, patience=3):
     meta = {'task': 'segmentation', 'arch': 'resnet18_unet', 'source': f'{REPO} + compatible OpenEarthMap labels',
             'taxonomy': 'hierarchical-landuse-v1', 'class_codes': CODES, 'class_names': NAMES,
             'gid_revision': state['revision'], 'dataset_revision': oem['revision'], 'updated_from': previous,
-            'training_config': {'epochs_completed': len(history), 'batch': batch, 'lr': 8e-5, 'train_samples': len(data[0])}}
+            'training_config': {'epochs_completed': len(history), 'batch': batch, 'lr': learning_rate, 'train_samples': len(data[0]), 'native_resolution': 512 if refine else 256}}
     meta['gid_scenes'] = sorted(state['scenes'])
+    if refine:
+        meta['training_config']['retention_scene'] = retention_scene
+        meta['training_config']['retention_previously_seen_by_parent'] = True
     meta['dataset_fingerprint'] = hashlib.sha256(json.dumps([state['revision'], oem['revision'], meta['gid_scenes']]).encode()).hexdigest()
     path = t.record_checkpoint('segmentation', model, meta, best, deploy=False)
     mlflow = t.configure_tracking('segmentation')
-    with mlflow.start_run(run_name='landuse_garden_adaptation'):
+    with mlflow.start_run(run_name='landuse_native_refinement' if refine else 'landuse_garden_adaptation'):
         mlflow.log_params(meta['training_config']); mlflow.log_metric('validation_miou', best)
         mlflow.log_metric('heldout_miou', score['mean_iou']); mlflow.log_artifact(str(path), 'model')
-    (t.RESULTS / 'landuse_report.json').write_text(json.dumps({'checkpoint': path.name, 'meta': meta,
-         'heldout': score, 'best_validation_miou': best, 'split_sizes': list(map(len, data))}, indent=2))
+    (t.RESULTS / ('landuse_native_report.json' if refine else 'landuse_report.json')).write_text(json.dumps({'checkpoint': path.name, 'meta': meta,
+         'heldout': score, 'baseline_validation': baseline, 'best_validation_miou': best, 'split_sizes': list(map(len, data))}, indent=2))
     print('LANDUSE_TRAINING_COMPLETE', path.name, score['mean_iou'], flush=True)
 
 
@@ -364,10 +465,11 @@ if __name__ == '__main__':
     parser.add_argument('--patience', type=int, default=3)
     parser.add_argument('--train-per-worker', type=int, default=2)
     parser.add_argument('--resume', action='store_true')
+    parser.add_argument('--refine', action='store_true', help='Continue the selected land-use model at native 512-pixel resolution')
     args = parser.parse_args()
     if args.action == 'prepare':
         prepare(args.train_per_worker)
     elif args.action == 'fine-masks':
         preserve_fine_masks()
     else:
-        fit(args.epochs, args.batch, args.resume, args.patience)
+        fit(args.epochs, args.batch, args.resume, args.patience, args.refine)

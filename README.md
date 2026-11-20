@@ -136,3 +136,11 @@ The segmentation dataset contains 790 Norway tiles with raw ESA codes and severe
 Baseline partitions are deterministic image-level splits, not geographic holdouts. Do not reimport the baseline through another source as new training data; cross-source scene duplicates and neighboring geographic tiles can leak across evaluation boundaries. Exact-image deduplication does not establish geographic independence. Source revisions/fingerprints can also change and must be reviewed.
 
 Land-cover segmentation does not predict soil quality or cultivation suitability. Percentages represent image-pixel shares. Hectare estimates assume a uniform, correct ground resolution; sensor, season, scale and region shifts need external validation. No claim of geographic generalization, production readiness, or completed milestone acceptance is made.
+
+## Native-resolution refinement
+
+Continue the selected six-heading land-use checkpoint with `python landuse.py train --refine --epochs 8 --batch 4 --patience 3`. This keeps 512-pixel imagery and one-pixel mask detail, uses the existing training sources, starts at learning rate 0.00002, preserves the parent checkpoint, and saves a separate resumable candidate. Add `--resume` with the same protocol to recover an interrupted run.
+
+The old validation fold had no forest reference pixels. Refinement therefore reserves one complete forest-containing former training scene for retention validation (5,391 training / 1,007 validation / 979 comparison tiles). The parent already saw this retention scene: it is not a new unseen test. The checkpoint records that scene, and future incremental replay keeps it out of training. Protected diagnostic/challenge images are checked before refinement begins. Original image/mask source files and original source partitions are not rewritten.
+
+Early stopping selects by validation mean IoU and retains the parent if no improvement occurs. Candidates remain experimental and are not automatically selected for the dashboard. Compare main-category and road scores before selecting a candidate; the previously used comparison set still cannot establish fresh geographic generalization. Label policy and independent target-domain reference work remain necessary even after more training.
