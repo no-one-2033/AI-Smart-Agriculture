@@ -402,6 +402,7 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
     if len(fresh) < min_new:
         raise ValueError(f'Need {min_new} new labeled training examples. Found {len(fresh)}. Ingest new data first.')
     new_val = [r for r in records if r['split'] == 'val']
+    weak_replay = weak_validation = None
     if kind == 'classification':
         original, labels, split, classes = t.get_classification_data()
         if meta.get('dataset_fingerprint') and meta['dataset_fingerprint'] != original._fingerprint:
@@ -436,15 +437,23 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
                 raise ValueError(f'Mask classes absent from baseline vocabulary: {sorted(unknown)}')
         anchor_size = 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1', 'five-land-groups-v1', 'six-land-groups-v1') else t.SIZE
         update_size = anchor_size if meta.get('taxonomy') in ('five-land-groups-v1', 'six-land-groups-v1') else t.SIZE
-        replay = t.SegmentationData(original, choose_replay(split['train'], max(0, replay_count - len(previous)), t.SEED), mapping, codes, train=True, size=update_size)
+        dense_replay_count = max(0,replay_count-len(previous))
+        if meta.get('scene_revision'):
+            from landuse import weak_scene_replay, SceneAndPixelLoss
+            weak_count=max(1,dense_replay_count//4) if dense_replay_count else 0
+            weak_replay,weak_validation=weak_scene_replay(meta,weak_count)
+            dense_replay_count-=len(weak_replay)
+        replay = t.SegmentationData(original, choose_replay(split['train'], dense_replay_count, t.SEED), mapping, codes, train=True, size=update_size)
         validation = t.SegmentationData(original, split['val'], mapping, codes, train=False, size=anchor_size)
         custom_train = CuratedSegmentation(fresh, codes, size=update_size)
         previous_train = CuratedSegmentation(previous, codes, size=update_size)
         custom_val = CuratedSegmentation(new_val, codes, train=False, size=update_size) if new_val else None
         evaluation = lambda model, loader: t.seg_confusion(model, loader, device, len(codes))['mean_iou']
         criterion = nn.CrossEntropyLoss(ignore_index=255)
+        if weak_validation is not None:
+            criterion=SceneAndPixelLoss().to(device)
         score_key = 'mean_iou'
-    components = [d for d in (custom_train, previous_train, replay) if len(d)]
+    components = [d for d in (custom_train, previous_train, replay, weak_replay) if d is not None and len(d)]
     train_set = ConcatDataset(components) if len(components) > 1 else components[0]
     if not len(train_set):
         raise ValueError('No training images')
@@ -453,6 +462,9 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
     five_heading = kind == 'segmentation' and meta.get('taxonomy') in ('five-land-groups-v1', 'six-land-groups-v1')
     anchor_before = t.seg_confusion(old_model, val_loader, device, len(codes)) if five_heading else None
     score_before = anchor_before['mean_iou'] if five_heading else evaluation(old_model, val_loader)
+    if weak_validation is not None:
+        from landuse import weak_scene_accuracy
+    weak_before=weak_scene_accuracy(old_model,t.dl(weak_validation,batch,False),device) if weak_validation is not None else None
     candidate, _ = t.build_from_checkpoint(t.MODELS / old_file, device=device)
     candidate.train()
     optimizer = torch.optim.AdamW(candidate.parameters(), lr=lr, weight_decay=1e-4)
@@ -483,6 +495,9 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
     class_gate = class_scores_preserved(anchor_before['per_class_iou'], anchor_after['per_class_iou'], tolerance) if five_heading else None
     if five_heading:
         approved = approved and class_gate
+    weak_after=weak_scene_accuracy(candidate,t.dl(weak_validation,batch,False),device) if weak_validation is not None else None
+    if weak_after is not None:
+        approved=approved and math.isfinite(weak_after) and weak_after+tolerance>=weak_before
     candidate_meta = dict(meta)
     candidate_meta.update({'updated_from': old_file, 'update_utc': utc(),
                            'trained_curated_ids': sorted(trained | {r['id'] for r in fresh}),
@@ -493,7 +508,9 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
     t.RESULTS.mkdir(parents=True, exist_ok=True)
     t.save_rows(t.RESULTS / f'{kind}_update_history.csv', history)
     report = {'task': kind, 'parent': old_file, 'candidate': path.name, 'new_train_records': len(fresh),
-              'replay_records': len(replay) + len(previous), 'curated_replay': len(previous), 'anchor_before': score_before, 'anchor_after': score_after,
+              'replay_records': len(replay) + len(previous) + (len(weak_replay) if weak_replay is not None else 0), 'curated_replay': len(previous), 'anchor_before': score_before, 'anchor_after': score_after,
+              'weak_scene_replay_records': len(weak_replay) if weak_replay is not None else 0,
+              'weak_scene_validation_before':weak_before,'weak_scene_validation_after':weak_after,
               'new_val_before': previous_new_score, 'new_val_after': new_score,
               'promotion_gate_passed': approved, 'auto_promoted': bool(approved and auto_promote),
               'anchor_per_class_iou_before': anchor_before['per_class_iou'] if five_heading else None,

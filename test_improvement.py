@@ -13,6 +13,40 @@ import landuse
 
 
 class ImprovementTests(unittest.TestCase):
+    def test_weak_scene_label_is_pooled_supervision_not_a_pixel_mask(self):
+        scores=torch.zeros(1,6,8,8,requires_grad=True)
+        target=torch.full((1,8,8),245,dtype=torch.long)
+        loss=landuse.SceneAndPixelLoss()(scores,target)
+        self.assertAlmostEqual(float(loss.detach()),.35*np.log(6),places=5)
+        loss.backward()
+        self.assertTrue((scores.grad[:,5]<0).all())
+        self.assertTrue((scores.grad[:,:5]>0).all())
+
+    def test_scene_loss_ignores_unknown_reference_and_supports_dense_replay(self):
+        scores=torch.zeros(2,6,8,8,requires_grad=True)
+        target=torch.full((2,8,8),255,dtype=torch.long)
+        target[0]=245;target[1,:,:4]=0
+        loss=landuse.SceneAndPixelLoss()(scores,target);loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+        self.assertTrue((scores.grad[1,:,:,4:]==0).all())
+
+    def test_weak_scene_replay_preserves_desert_and_excludes_validation(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            rows=[{'id':str(i),'target':target,'fold':'train'} for i,target in enumerate([0,1,4,5])]
+            rows += [{'id':'heldout','target':5,'fold':'val'}]
+            (root/'manifest.json').write_text(json.dumps({'revision':'locked','records':rows}))
+            with patch.object(landuse,'SCENE_ROOT',root):
+                replay,validation=landuse.weak_scene_replay({'scene_revision':'locked'},4)
+                self.assertEqual({r['target'] for r in replay.rows},{0,1,4,5})
+                self.assertEqual([r['id'] for r in validation.rows],['heldout'])
+                self.assertNotIn('heldout',[r['id'] for r in replay.rows])
+                replay,_=landuse.weak_scene_replay({'scene_revision':'locked'},1)
+                self.assertEqual(replay.rows[0]['target'],5)
+                with self.assertRaisesRegex(ValueError,'revision'):
+                    landuse.weak_scene_replay({'scene_revision':'different'},4)
+
     def test_bare_ground_has_a_real_supervised_output(self):
         labels=landuse.five_labels(np.arange(9,dtype='uint8'),'oem',bare_ground=True)
         np.testing.assert_array_equal(labels,[255,5,255,2,3,4,1,0,2])

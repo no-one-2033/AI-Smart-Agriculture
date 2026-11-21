@@ -922,8 +922,190 @@ def five_evaluate(filename, batch=8, bare_ground=False):
     return report
 
 
+SCENE_ROOT = t.DATA / 'bare_scenes'
+SCENE_CLASSES = {12: (5, 'desert'), 31: (0, 'rectangular_farmland'), 13: (4, 'forest'), 21: (1, 'lake')}
+
+
+def prepare_bare_scenes():
+    """Scene labels are weak supervision, never fabricated dense pixel masks."""
+    import io
+    import pyarrow.parquet as pq
+    repo = 'timm/resisc45'
+    revision = url_json('https://huggingface.co/api/datasets/' + repo)['sha']
+    card = url_json('https://huggingface.co/api/datasets/' + repo)['cardData']
+    names = card['dataset_info']['features'][1]['dtype']['class_label']['names']
+    if any(names[str(k)] != name for k, (_, name) in SCENE_CLASSES.items()):
+        raise ValueError('RESISC scene class definitions changed')
+    SCENE_ROOT.mkdir(parents=True, exist_ok=True)
+    manifest = SCENE_ROOT / 'manifest.json'
+    if manifest.exists():
+        saved = json.loads(manifest.read_text())
+        if saved['revision'] != revision: raise ValueError('Scene revision changed')
+        print('Scene cache ready:', len(saved['records']), flush=True); return saved
+    files = url_json(f'https://huggingface.co/api/datasets/{repo}/tree/{revision}/data')
+    protection = json.loads((t.DATA/'evaluation/protection.json').read_text())
+    protected = set(protection['pixel_fingerprints'])
+    records = []
+    for split in ['train', 'validation']:
+        item = next(x for x in files if Path(x['path']).name.startswith(split+'-'))
+        raw = SCENE_ROOT / Path(item['path']).name
+        im.fetch(f'https://huggingface.co/datasets/{repo}/resolve/{revision}/{item["path"]}', raw, item['size'])
+        table = pq.read_table(raw)
+        for label, (group, name) in SCENE_CLASSES.items():
+            subset = [r for r in table.to_pylist() if r['label'] == label]
+            subset.sort(key=lambda r: hashlib.sha256(('bare-scenes-42:'+r['image_id']).encode()).hexdigest())
+            count = (200 if label in [12,31] else 100) if split == 'train' else (40 if label in [12,31] else 20)
+            for row in subset[:count]:
+                ident = hashlib.sha256(row['image_id'].encode()).hexdigest()[:24]
+                image = Image.open(io.BytesIO(row['image']['bytes'])).convert('RGB')
+                if t.pixel_fingerprint(image) in protected: raise ValueError('Protected challenge in scene source')
+                image.save(SCENE_ROOT/(ident+'.jpg'), quality=95)
+                records.append({'id':ident,'source_id':row['image_id'],'source_label':label,'target':group,
+                                'scene_class':name,'fold':'train' if split=='train' else 'val'})
+        # Only the processed, generated shard in this cache, not source/user data.
+        del table
+        raw.unlink()
+    if len({r['id'] for r in records}) != len(records): raise ValueError('Scene split overlaps')
+    state = {'revision':revision,'repo':repo,'records':records,'supervision':'image-level class only; no pixel masks',
+             'geography':'Source split retained; geolocation/near-duplicate independence unverified'}
+    manifest.write_text(json.dumps(state,indent=2)); print('BARE_SCENES_READY',len(records),flush=True)
+    return state
+
+
+class WeakScenes(torch.utils.data.Dataset):
+    def __init__(self, rows, training=False):
+        self.rows=rows;self.training=training
+    def __len__(self):return len(self.rows)
+    def __getitem__(self,i):
+        row=self.rows[i]
+        with Image.open(SCENE_ROOT/(row['id']+'.jpg')) as source:
+            image=source.convert('RGB').resize((512,512),Image.Resampling.BILINEAR)
+        if self.training:
+            if random.random()<.5:image=TF.hflip(image)
+            if random.random()<.5:image=TF.vflip(image)
+            image=transforms.ColorJitter(.1,.1,.08,.01)(image)
+        # Sentinel identifies only a source scene label. It is not a pixel target.
+        target=torch.full((512,512),240+row['target'],dtype=torch.long)
+        return TF.normalize(TF.to_tensor(image),t.MEAN,t.STD),target
+
+
+class SceneAndPixelLoss(nn.Module):
+    def __init__(self):
+        super().__init__();self.dense=im.BalancedLoss(torch.ones(6))
+    def forward(self,scores,target):
+        hard=target<6
+        loss=self.dense(scores,torch.where(hard,target,255)) if hard.any() else scores.sum()*0
+        group=target[:,0,0]-240;weak=(group>=0)&(group<6)
+        if weak.any():
+            pooled=scores[weak].float().softmax(1).mean((2,3))
+            # A scene label supervises pooled class presence, not every pixel.
+            loss=loss+.35*(-pooled.gather(1,group[weak,None]).clamp_min(1e-7).log()).mean()
+        return loss
+
+
+def weak_scene_accuracy(model,loader,device):
+    correct=total=0;model.eval()
+    with torch.inference_mode():
+        for x,y in loader:
+            probs=model(x.to(device)).float().softmax(1).mean((2,3)).cpu()
+            correct+=int((probs.argmax(1)==y[:,0,0]-240).sum());total+=len(x)
+    return correct/max(total,1)
+
+
+def weak_scene_replay(meta,count):
+    state=json.loads((SCENE_ROOT/'manifest.json').read_text())
+    if state['revision']!=meta['scene_revision']:
+        raise ValueError('Weak-scene replay source revision changed')
+    rows=[r for r in state['records'] if r['fold']=='train']
+    validation=WeakScenes([r for r in state['records'] if r['fold']=='val'])
+    rng=random.Random(42);selected=[]
+    for target in [5,0,4,1]:
+        pool=[i for i,row in enumerate(rows) if row['target']==target]
+        if pool and len(selected)<count:selected.append(rng.choice(pool))
+    remaining=[i for i in range(len(rows)) if i not in selected]
+    selected+=rng.sample(remaining,min(max(0,count-len(selected)),len(remaining)))
+    return WeakScenes([rows[i] for i in selected],True),validation
+
+
+def bare_scene_fit(parent_filename,epochs=2,batch=8):
+    """Bounded weak-scene refinement with original dense-label replay."""
+    import pipeline as registry_io
+    if epochs<1 or batch<1 or parent_filename not in {r['file'] for r in registry_io.read_registry().get('segmentation',[])}:
+        raise ValueError('Use a registered six-heading parent and positive epochs/batch')
+    t.seed_all();torch.set_num_threads(4);device=t.device_name()
+    model,meta=t.build_from_checkpoint(t.MODELS/parent_filename,device)
+    if meta.get('taxonomy')!=BARE_TAXONOMY:raise ValueError('Weak scenes require the supervised six-heading model')
+    scenes=json.loads((SCENE_ROOT/'manifest.json').read_text())
+    state=json.loads((ROOT/'manifest.json').read_text());oem=json.loads((im.CACHE/'manifest.json').read_text())
+    if (state['revision'],oem['revision'])!=(meta['gid_revision'],meta['dataset_revision']):raise ValueError('Dense source revisions changed')
+    if not set(meta['gid_scenes'])<=set(state['scenes']):raise ValueError('A parent training scene is missing')
+    state=dict(state,records=[r for r in state['records'] if r['scene'] in meta['gid_scenes']])
+    state,retention=refinement_state(state,meta['training_config']['retention_scene'])
+    native=NativeLandUse(state['records'],oem,low_resolution=True,five_groups=True,bare_ground=True)
+    rng=random.Random(42)
+    # Replay equally from the two dense sources; never sample evaluation folds.
+    chosen=[]
+    for source in ['oem','gid']:
+        pool=[i for i,r in enumerate(native.rows) if r['source']==source]
+        chosen+=rng.sample(pool,min(768,len(pool)))
+    weak_train=WeakScenes([r for r in scenes['records'] if r['fold']=='train'],True)
+    weak_val=WeakScenes([r for r in scenes['records'] if r['fold']=='val'])
+    training=torch.utils.data.ConcatDataset([torch.utils.data.Subset(native,chosen),weak_train])
+    parts=im.partitions(oem)
+    val_parts=[PartialOEM(parts[1],five_groups=True,bare_ground=True),FiveGID([r for r in state['records'] if r['fold']=='val'])]
+    def loader(ds,shuffle=False):return torch.utils.data.DataLoader(ds,batch_size=batch,shuffle=shuffle,num_workers=0,pin_memory=device.type=='cuda')
+    val_loaders=[loader(d) for d in val_parts];weak_loader=loader(weak_val)
+    def measure():
+        scores=[t.seg_confusion(model,l,device,6) for l in val_loaders]
+        accuracy=weak_scene_accuracy(model,weak_loader,device)
+        return {'oem':scores[0],'gid':scores[1],'scene_dominant_accuracy':accuracy,
+                'selection_score':.45*scores[0]['mean_iou']+.45*scores[1]['mean_iou']+.1*accuracy}
+    baseline=measure();best=baseline;best_epoch=0
+    best_state={k:v.detach().cpu().clone() for k,v in model.state_dict().items()}
+    model.freeze_batch_norm=True
+    criterion=SceneAndPixelLoss().to(device);optimizer=torch.optim.AdamW(model.parameters(),lr=1e-5,weight_decay=1e-4)
+    scaler=t.new_scaler(device.type=='cuda');history=[]
+    print('SCENE_BASELINE',json.dumps(baseline),'training',len(training),flush=True)
+    for epoch in range(epochs):
+        loss=t.train_epoch(model,loader(training,True),optimizer,device,scaler,criterion,seg=True)
+        score=measure()
+        retained=all(score['oem']['per_class_iou'][i]>=baseline['oem']['per_class_iou'][i]-.03 for i in [4,5]) and all(
+            score[source]['mean_iou']>=baseline[source]['mean_iou']-.02 for source in ['oem','gid'])
+        if not np.isfinite(loss):raise ValueError('Nonfinite scene refinement')
+        if retained and score['selection_score']>best['selection_score']+1e-4:
+            best=score;best_epoch=epoch+1;best_state={k:v.detach().cpu().clone() for k,v in model.state_dict().items()}
+        history.append({'epoch':epoch+1,'loss':loss,'selection_score':score['selection_score'],
+                        'scene_dominant_accuracy':score['scene_dominant_accuracy'],'tree_and_bare_retained':retained})
+        t.save_rows(t.RESULTS/'bare_scene_history.csv',history)
+        torch.save({'model':model.state_dict(),'best_model':best_state,'epoch':epoch+1,'parent':parent_filename,
+                    'scene_revision':scenes['revision'],'history':history,'best_epoch':best_epoch},t.MODELS/'bare_scene_resume.pt')
+        print('SCENE_EPOCH',json.dumps(history[-1]),flush=True)
+    model.load_state_dict(best_state)
+    testing=torch.utils.data.ConcatDataset([PartialOEM(parts[2],five_groups=True,bare_ground=True),FiveGID([r for r in state['records'] if r['fold']=='test'])])
+    test=t.seg_confusion(model,loader(testing),device,6)
+    stress=t.seg_confusion(model,loader(ResolutionStress(testing)),device,6)
+    updated=dict(meta,updated_from=parent_filename,scene_revision=scenes['revision'])
+    updated['training_config']={**meta['training_config'],'epochs_completed':len(history),'selected_epoch':best_epoch,
+       'stage':'weak scene refinement','dense_replay_samples':len(chosen),'weak_scene_train_samples':len(weak_train),
+       'weak_scene_validation_samples':len(weak_val),'supervision':'pooled scene class loss 0.35; original dense masks unchanged',
+       'selection_rule':'0.45 OEM + 0.45 GID validation IoU + 0.10 scene dominant accuracy; tree/bare OEM IoU drop <=0.03 and source mean drops <=0.02'}
+    path=t.record_checkpoint('segmentation',model,updated,best['selection_score'],deploy=False)
+    result={'checkpoint':path.name,'parent':parent_filename,'meta':updated,'baseline_validation':baseline,'best_validation':best,
+            'heldout':test,'heldout_stress':stress,'history':history,'scene_split_sizes':[len(weak_train),len(weak_val)],
+            'limitations':'Scene labels are not pixel references. Source scene split has unverified geographic independence. Challenge captures remain excluded.'}
+    report=t.RESULTS/'bare_scene_report.json';report.write_text(json.dumps(result,indent=2))
+    registry=registry_io.read_registry();entry=registry['segmentation'][-1]
+    entry.update(taxonomy=BARE_TAXONOMY,display_name='Six-category land map (experimental)',quality_status='experimental',comparison_miou=test['mean_iou'],resolution_stress_miou=stress['mean_iou'])
+    registry_io.write_registry(registry)
+    mlflow=t.configure_tracking('segmentation')
+    with mlflow.start_run(run_name='bare_ground_weak_scene_refinement'):
+        mlflow.log_params(updated['training_config']);mlflow.log_metrics({'comparison_miou':test['mean_iou'],'stress_miou':stress['mean_iou'],'scene_validation_accuracy':best['scene_dominant_accuracy']})
+        mlflow.log_artifact(str(path),'model');mlflow.log_artifact(str(report),'evaluation')
+    print('SCENE_TRAINING_COMPLETE',path.name,flush=True)
+
+
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(); parser.add_argument('action', choices=['prepare', 'fine-masks', 'train', 'calibrate', 'robust', 'five', 'five-evaluate', 'bare', 'bare-evaluate'])
+    parser = argparse.ArgumentParser(); parser.add_argument('action', choices=['prepare', 'fine-masks', 'train', 'calibrate', 'robust', 'five', 'five-evaluate', 'bare', 'bare-evaluate', 'bare-scenes-prepare', 'bare-scenes'])
     parser.add_argument('--epochs', type=int, default=8); parser.add_argument('--batch', type=int, default=8)
     parser.add_argument('--patience', type=int, default=3)
     parser.add_argument('--train-per-worker', type=int, default=2)
@@ -932,7 +1114,13 @@ if __name__ == '__main__':
     parser.add_argument('--parent', help='Registered checkpoint filename to refine without changing the active dashboard model')
     parser.add_argument('--calibration-images', type=int, default=384)
     args = parser.parse_args()
-    if args.action == 'bare-evaluate':
+    if args.action == 'bare-scenes-prepare':
+        prepare_bare_scenes()
+    elif args.action == 'bare-scenes':
+        if args.resume:
+            parser.error('Scene refinement uses registered checkpoint continuation: pass a saved candidate as --parent; --resume is supported by the dense training stages')
+        bare_scene_fit(args.parent, args.epochs, args.batch)
+    elif args.action == 'bare-evaluate':
         five_evaluate(args.parent, args.batch, bare_ground=True)
     elif args.action == 'bare':
         five_fit(args.parent, args.epochs, args.batch, args.resume, bare_ground=True)

@@ -106,6 +106,8 @@ with t1:
         if closed_set:
             headings = 'Agriculture, Water, Urban, Roads, Trees and Bare ground' if entry.get('taxonomy') == 'six-land-groups-v1' else 'Agriculture, Water, Urban, Roads and Trees'
             st.caption('Assigns every pixel to ' + headings + '. Raise the confidence threshold only if you want low-confidence pixels left unassigned.')
+            if entry.get('taxonomy') == 'six-land-groups-v1':
+                st.caption('The map reports Bare ground as one category; it does not distinguish Desert from exposed soil, sand or rock.')
         gsd = st.number_input('Original image ground resolution (metres/pixel; 0 = unknown)',
                               min_value=0.0, max_value=10000.0, value=0.0, step=0.5)
         if uploader is not None:
