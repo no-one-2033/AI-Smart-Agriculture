@@ -1,3 +1,37 @@
+# Forest recognition correction
+
+The earlier six-output adaptation ignored or weakly supervised OEM tree-canopy pixels. On the supplied full-resolution forest image, it assigned virtually none of the selected forest interior to Trees. This was a model regression, not a category-name problem.
+
+The new model has exactly Agriculture, Water, Urban, Roads and Trees as learned outputs. It starts from the earlier tree-supervised OEM model, trains canopy directly as Trees, ignores unsupported reference surfaces, and assigns every pixel by default. No rule relabels Water or residual predictions as Trees. Future incremental replay keeps this label policy and 512-pixel detail; automatic promotion checks every category, so average improvement cannot hide a tree collapse.
+
+Checkpoint: `segmentation_20261121_065012_854636.pt`. Actual CUDA training: 3 epochs on the RTX 4050, 8,644 training tiles; selected epoch 3. The first attempt failed while spawning Windows workers because the paging file was exhausted. The successful run used single-process data loading. The failed attempt is not counted as a completed training epoch.
+
+## Actual checks
+
+- 55 local unit/integration tests passed; synthetic inference smoke passed.
+- 1,007 validation tiles, plus a 192-image reduced-detail validation diagnostic. Selection used validation only and required OEM Trees IoU retention.
+- 979 source-location comparison tiles: mean IoU 0.6903, pixel accuracy 86.35%.
+- Reduced-detail views of those same tiles: mean IoU 0.6056. These are correlated views, not additional independent cases.
+- Exact uploaded forest image: 97.44% of the forest interior rectangle is now assigned Trees; 1.57% is assigned Water. The rectangle is x=16..289, y=81..435 in the 725x473 image. This is predicted coverage, not reference accuracy. Some small water errors remain.
+- All image pixels receive one of the five requested headings at the default threshold. No Other output channel or default uncertainty substitution.
+- The user image never enters this training command. Actual re-import was rejected by decoded-image hash protection; no curated training record was added.
+
+| Category | Comparison IoU |
+|---|---:|
+| Agriculture | 0.7753 |
+| Water | 0.5271 |
+| Urban | 0.7649 |
+| Roads | 0.5551 |
+| Trees | 0.8293 |
+
+Scores use the new `five-land-groups-v1` source-reference protocol, including direct OEM canopy references. Historical six-class scores used different labels and cannot be compared directly. These source locations are held out from optimization, but the datasets have been compared repeatedly during development; independent target-domain acceptance remains pending. The previously used forest-retention scene is not a new independent test. Canopy is a Trees cover proxy and does not distinguish forest from orchard use. The ten requested subcategories remain image-level classifier outputs.
+
+The model is selected only for the local experimental dashboard. MLflow records the real run; DVC model and evaluation pointers preserve the candidate and reports. CI status and backup verification are recorded separately after completion.
+
+---
+
+# Historical evidence
+
 # Smart Agriculture improvement report — 19 November 2026
 
 The model is improved, but remains an **experimental prototype**, not a reliable tool for measuring this scene's land percentages. The supplied image has no pixel ground truth, and its location, sensor and resolution are unknown. Water boundaries and some urban predictions remain questionable.

@@ -140,10 +140,10 @@ with t1:
                     values = percentages(result['mask'], result['meta']['class_codes'], valid, result['meta'].get('taxonomy'))
                     st.subheader('Main land categories')
                     st.dataframe(pd.DataFrame(grouped_cover(values)), hide_index=True, width='stretch')
-                    st.caption('Pixel labels do not distinguish crop subtypes, river versus lake, residential versus industrial, or highway versus other roads. Those subcategories belong to the single-tile classifier. Pixels outside the five requested groups are reported as Uncertain.')
-                    if result['meta'].get('taxonomy') == 'hierarchical-landuse-v1':
+                    st.caption('Pixel labels do not distinguish crop subtypes, river versus lake, residential versus industrial, or highway versus other roads. Those subcategories belong to the single-tile classifier.')
+                    if result['meta'].get('taxonomy') in ('hierarchical-landuse-v1', 'five-land-groups-v1'):
                         st.caption('Agriculture follows your grouping and includes herbaceous cover as well as crop/garden land. It is not all cultivated acreage.')
-                        st.caption('Garden/orchard land can be Agriculture even when it has tree canopy. Unknown image scale and sensor differences can still cause substantial errors.')
+                        st.caption('Tree cover alone does not distinguish forest from orchard use. Image scale and sensor differences can still cause errors.')
                     if 110 not in result['meta']['class_codes']:
                         st.warning('This older model has no road label. Its output cannot identify roads.')
                     a, b = st.columns(2)
