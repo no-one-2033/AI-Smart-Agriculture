@@ -417,7 +417,7 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
         criterion = nn.CrossEntropyLoss()
         score_key = 'macro_f1'
     else:
-        if meta.get('taxonomy') in ('hierarchical-landuse-v1', 'five-land-groups-v1'):
+        if meta.get('taxonomy') in ('hierarchical-landuse-v1', 'five-land-groups-v1', 'six-land-groups-v1'):
             from landuse import incremental_data
             original, split, mapping, codes, _ = incremental_data(meta)
         elif meta.get('taxonomy') == 'openearthmap-v1':
@@ -434,8 +434,8 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
                 unknown = set(map(int, np.unique(np.asarray(mask)))) - set(codes) - {0}
             if unknown:
                 raise ValueError(f'Mask classes absent from baseline vocabulary: {sorted(unknown)}')
-        anchor_size = 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1', 'five-land-groups-v1') else t.SIZE
-        update_size = anchor_size if meta.get('taxonomy') == 'five-land-groups-v1' else t.SIZE
+        anchor_size = 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1', 'five-land-groups-v1', 'six-land-groups-v1') else t.SIZE
+        update_size = anchor_size if meta.get('taxonomy') in ('five-land-groups-v1', 'six-land-groups-v1') else t.SIZE
         replay = t.SegmentationData(original, choose_replay(split['train'], max(0, replay_count - len(previous)), t.SEED), mapping, codes, train=True, size=update_size)
         validation = t.SegmentationData(original, split['val'], mapping, codes, train=False, size=anchor_size)
         custom_train = CuratedSegmentation(fresh, codes, size=update_size)
@@ -450,7 +450,7 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
         raise ValueError('No training images')
     train_loader = t.dl(train_set, batch, True)
     val_loader = t.dl(validation, batch, False)
-    five_heading = kind == 'segmentation' and meta.get('taxonomy') == 'five-land-groups-v1'
+    five_heading = kind == 'segmentation' and meta.get('taxonomy') in ('five-land-groups-v1', 'six-land-groups-v1')
     anchor_before = t.seg_confusion(old_model, val_loader, device, len(codes)) if five_heading else None
     score_before = anchor_before['mean_iou'] if five_heading else evaluation(old_model, val_loader)
     candidate, _ = t.build_from_checkpoint(t.MODELS / old_file, device=device)

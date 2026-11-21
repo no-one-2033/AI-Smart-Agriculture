@@ -1,5 +1,13 @@
 # Working label policy
 
+## Expanded six-heading protocol
+
+`six-land-groups-v1` adds **Bare ground** to Agriculture, Water, Urban, Roads and Trees. Its catalog subcategories are **Desert** and **Exposed soil / sand / rock**. OEM bare-ground source ID 1 directly supervises the new sixth parent output (application code 60). The source does not separate those two subcategories, so no learned subtype discrimination is claimed. The EuroSAT image classifier retains its existing ten classes; it cannot identify the new subtypes.
+
+GID's old residual class denotes shrub cover, not bare ground, and remains an ignored reference. Rangeland remains ignored where functional use is unknown. Harvested/plowed crop fields remain Agriculture when their managed-field context is clear; visible dryness alone does not justify Bare ground or Desert. The six-output model assigns each pixel to one explicit parent category by default. There is no Other output.
+
+The earlier five-heading protocol and its reports remain historical evidence. Comparisons across different reference vocabularies must use the same remapped references before interpreting score changes.
+
 This is a documented working convention, not independently approved ground truth.
 
 ## The requested reporting hierarchy

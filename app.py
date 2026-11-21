@@ -13,7 +13,7 @@ import plotly.express as px
 import streamlit as st
 import torch
 
-from train import ROOT, MODELS, RESULTS, ESA, HIERARCHY, grouped_cover, grouped_probabilities, build_from_checkpoint, classify_single, percentages, render_overlay, segment_large
+from train import ROOT, MODELS, RESULTS, ESA, HIERARCHY, SEGMENTATION_HIERARCHY, grouped_cover, grouped_probabilities, build_from_checkpoint, classify_single, percentages, render_overlay, segment_large
 
 st.set_page_config(page_title='Smart Agriculture | Satellite Analysis', page_icon='🛰️', layout='wide')
 st.markdown('''<style>
@@ -22,7 +22,7 @@ st.markdown('''<style>
 </style>''', unsafe_allow_html=True)
 st.title('Smart Agriculture')
 st.caption('Satellite land-cover classification, mixed-land segmentation, and local model monitoring')
-st.caption('Categories: ' + ' | '.join(f'{key}: {", ".join(value)}' for key, value in HIERARCHY.items()))
+st.caption('Categories: ' + ' | '.join(f'{key}: {", ".join(value)}' for key, value in SEGMENTATION_HIERARCHY.items()))
 
 
 def available(kind):
@@ -100,11 +100,12 @@ with t1:
             st.caption('Independent acceptance review is pending. Reduced-detail scores use downsampled benchmark images, not this upload.')
         uploader = st.file_uploader('Upload satellite imagery', type=['png', 'jpg', 'jpeg', 'tif', 'tiff', 'bmp'], key='seg_upload')
         alpha = st.slider('Overlay opacity', 0.1, 1.0, 0.58, 0.05)
-        closed_set = entry.get('taxonomy') == 'five-land-groups-v1'
+        closed_set = entry.get('taxonomy') in ('five-land-groups-v1', 'six-land-groups-v1')
         threshold = st.slider('Minimum pixel confidence', 0.0, 0.95, 0.0 if closed_set else 0.40, 0.05,
                               key='pixel_confidence_' + entry['file'])
         if closed_set:
-            st.caption('Assigns every pixel to Agriculture, Water, Urban, Roads or Trees. Raise the confidence threshold only if you want low-confidence pixels left unassigned.')
+            headings = 'Agriculture, Water, Urban, Roads, Trees and Bare ground' if entry.get('taxonomy') == 'six-land-groups-v1' else 'Agriculture, Water, Urban, Roads and Trees'
+            st.caption('Assigns every pixel to ' + headings + '. Raise the confidence threshold only if you want low-confidence pixels left unassigned.')
         gsd = st.number_input('Original image ground resolution (metres/pixel; 0 = unknown)',
                               min_value=0.0, max_value=10000.0, value=0.0, step=0.5)
         if uploader is not None:
@@ -128,7 +129,7 @@ with t1:
                         'input_token': hashlib.sha256(uploader.getvalue()).hexdigest()
                     }
                     preview = percentages(mask, meta['class_codes'], confidences >= threshold, meta.get('taxonomy'))
-                    log_event({'kind': 'segmentation', 'reporting_protocol': 'five_requested_groups_v1', 'model_version': entry['file'], 'width': image.width,
+                    log_event({'kind': 'segmentation', 'reporting_protocol': meta.get('taxonomy'), 'model_version': entry['file'], 'width': image.width,
                                'height': image.height, 'seconds': elapsed,
                                'mean_confidence': round(float(confidences.mean()), 4),
                                'distribution': {r['land_type']: r['percentage'] for r in preview}})
@@ -141,7 +142,9 @@ with t1:
                     st.subheader('Main land categories')
                     st.dataframe(pd.DataFrame(grouped_cover(values)), hide_index=True, width='stretch')
                     st.caption('Pixel labels do not distinguish crop subtypes, river versus lake, residential versus industrial, or highway versus other roads. Those subcategories belong to the single-tile classifier.')
-                    if result['meta'].get('taxonomy') in ('hierarchical-landuse-v1', 'five-land-groups-v1'):
+                    if result['meta'].get('taxonomy') == 'six-land-groups-v1':
+                        st.caption('Bare ground covers exposed soil, sand and rock, including desert surfaces. The model reports the parent category; it does not separate Desert from exposed soil/sand/rock.')
+                    if result['meta'].get('taxonomy') in ('hierarchical-landuse-v1', 'five-land-groups-v1', 'six-land-groups-v1'):
                         st.caption('Agriculture follows your grouping and includes herbaceous cover as well as crop/garden land. It is not all cultivated acreage.')
                         st.caption('Tree cover alone does not distinguish forest from orchard use. Image scale and sensor differences can still cause errors.')
                     if 110 not in result['meta']['class_codes']:
@@ -179,6 +182,7 @@ with t1:
 
 with t2:
     st.subheader('EuroSAT 10-class classification')
+    st.caption('Bare ground and its subcategories are supported only as a parent category in the six-category mixed-land model; this ten-class classifier has no bare-ground label.')
     st.caption('For a satellite tile showing one main land type. A large mixed-land scene should be analyzed in the first tab.')
     if not cls_options:
         st.error('No trained classifier found. Run `python train.py --task classification` first.')

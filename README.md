@@ -139,6 +139,14 @@ Land-cover segmentation does not predict soil quality or cultivation suitability
 
 ## Native-resolution refinement
 
+### Bare ground parent category
+
+The expanded segmentation vocabulary is Agriculture, Water, Urban, Roads, Trees and **Bare ground**. The Bare ground catalog lists **Desert** and **Exposed soil / sand / rock**. Source masks support the parent only: neither the mixed map nor the existing EuroSAT classifier separately predicts those two subtypes. No Other category is introduced.
+
+Train with `python landuse.py bare --parent segmentation_20261119_100636_255579.pt --epochs 2 --batch 8`, or repeat an interrupted run with identical settings plus `--resume`. This reuses the existing group-training implementation and pretrained OEM bare-ground weights. OEM bare-ground ID 1 supplies direct class supervision; OEM rangeland and GID shrub residuals remain ignored, never relabeled Bare ground. The replay pipeline preserves that mapping and the 512-pixel context. Validation retains tree recognition and records the versioned `six-land-groups-v1` protocol. Results/resume/history use `bare_groups_*`; the five-group history is preserved. Repeat comparison with `python landuse.py bare-evaluate --parent CHECKPOINT_FILENAME.pt --batch 8`.
+
+Brown harvested/plowed fields should remain Agriculture where field context establishes that use. A dry appearance alone does not establish desert. Explicit source label conflicts and unseen sensor/scale differences remain limitations.
+
 ### Five requested headings and direct tree supervision
 
 `python landuse.py five --parent segmentation_20261119_100636_255579.pt --epochs 3 --batch 8` initializes a five-channel head from the original OEM model, preserving its learned tree channel. OpenEarthMap canopy now directly supervises Trees; the earlier six-heading adaptation ignored or weakly supervised it and regressed on a forest image. Bare/rangeland OEM reference pixels and GID residual labels are ignored, never turned into an extra prediction category. Source images and historical references are preserved.

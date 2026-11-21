@@ -13,6 +13,53 @@ import landuse
 
 
 class ImprovementTests(unittest.TestCase):
+    def test_bare_ground_has_a_real_supervised_output(self):
+        labels=landuse.five_labels(np.arange(9,dtype='uint8'),'oem',bare_ground=True)
+        np.testing.assert_array_equal(labels,[255,5,255,2,3,4,1,0,2])
+        np.testing.assert_array_equal(landuse.five_labels(np.array([0,4,5,255]),'gid',bare_ground=True),[0,4,255,255])
+        scores=torch.zeros(1,6,1,1,requires_grad=True)
+        nn.CrossEntropyLoss()(scores,torch.tensor([[[int(labels[1])]]])).backward()
+        self.assertLess(scores.grad[0,5,0,0],0)
+
+    def test_bare_ground_transfer_preserves_original_bare_weights(self):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__();self.head=nn.Sequential(nn.Conv2d(3,8,1))
+        model=Model(); original=model.head[-1].weight.detach().clone()
+        landuse.five_from_oem(model,bare_ground=True)
+        self.assertEqual(model.head[-1].out_channels,6)
+        torch.testing.assert_close(model.head[-1].weight[5],original[0])
+        torch.testing.assert_close(model.head[-1].weight[4],original[4])
+
+    def test_bare_ground_reporting_conserves_pixels_without_other(self):
+        mask=np.arange(6,dtype='uint8')[None]
+        rows=t.percentages(mask,landuse.BARE_CODES,taxonomy=landuse.BARE_TAXONOMY)
+        groups=t.grouped_cover(rows)
+        self.assertEqual({r['land_type'] for r in rows},set(t.SEGMENTATION_HIERARCHY))
+        self.assertEqual(sum(r['pixels'] for r in groups),6)
+        self.assertEqual(next(r['pixels'] for r in groups if r['category']=='Bare ground'),1)
+        self.assertNotIn('Other',{r['category'] for r in groups})
+        self.assertEqual(len(t.SEGMENTATION_HIERARCHY['Bare ground']),2)
+        self.assertNotIn('Bare ground',t.HIERARCHY)
+
+    def test_bare_ground_replay_keeps_gid_shrub_out_of_new_class(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);gid=root/'gid';oem=root/'oem';gid.mkdir();oem.mkdir()
+            state={'revision':'g','scenes':['train/scene'],'records':[{'id':'g','fold':'train','scene':'train/scene'}]}
+            (gid/'manifest.json').write_text(json.dumps(state))
+            (oem/'manifest.json').write_text(json.dumps({'revision':'o','records':[]}))
+            for folder,ident,values in [(oem,'o',[1,5,7]),(gid,'g',[5,4,0])]:
+                Image.new('RGB',(3,1)).save(folder/f'{ident}.jpg')
+                Image.fromarray(np.array([values],dtype='uint8')).save(folder/f'{ident}.png')
+            meta={'taxonomy':landuse.BARE_TAXONOMY,'gid_revision':'g','dataset_revision':'o',
+                  'gid_scenes':['train/scene'],'dataset_fingerprint':'bare-six'}
+            with patch.object(landuse,'ROOT',gid),patch.object(im,'CACHE',oem),patch.object(im,'partitions',return_value=([{'id':'o'}],[],[])):
+                data,_,_,codes,_=landuse.incremental_data(meta)
+                np.testing.assert_array_equal(np.asarray(data[0]['mask']),[[60,10,40]])
+                np.testing.assert_array_equal(np.asarray(data[1]['mask']),[[0,10,40]])
+                self.assertEqual(codes,[40,80,50,110,10,60])
+
     def test_five_heading_update_gate_catches_tree_collapse_despite_average_gain(self):
         before = [.3,.3,.3,.3,.8]
         after = [.8,.8,.8,.8,.1]

@@ -58,6 +58,7 @@ HIERARCHY = {
     'Water': ['River', 'SeaLake'], 'Urban': ['Residential', 'Industrial'],
     'Roads': ['Highway'], 'Trees': ['Forest'],
 }
+SEGMENTATION_HIERARCHY = {**HIERARCHY, 'Bare ground': ['Desert', 'Exposed soil / sand / rock']}
 OEM_NAMES = {60: 'Bare land', 30: 'Rangeland', 120: 'Developed space', 110: 'Roads',
              10: 'Trees', 80: 'Water', 40: 'Agriculture land', 50: 'Buildings'}
 
@@ -70,8 +71,11 @@ def grouped_probabilities(rows):
 
 def grouped_cover(rows):
     mapping = {'Agriculture': 'Agriculture', 'Urban': 'Urban', 'Cropland': 'Agriculture', 'Agriculture land': 'Agriculture', 'Buildings': 'Urban', 'Water': 'Water', 'Built-up': 'Urban',
-               'Developed space': 'Urban', 'Roads': 'Roads', 'Trees': 'Trees', 'Uncertain': 'Uncertain'}
+               'Developed space': 'Urban', 'Roads': 'Roads', 'Trees': 'Trees', 'Uncertain': 'Uncertain',
+               'Bare ground': 'Bare ground', 'Bare land': 'Bare ground'}
     groups = dict.fromkeys([*HIERARCHY, 'Uncertain'], 0)
+    if any(row['land_type'] in ('Bare ground', 'Bare land') for row in rows):
+        groups['Bare ground'] = 0
     for row in rows:
         groups[mapping.get(row['land_type'], 'Uncertain')] += row['pixels']
     total = sum(groups.values())
@@ -743,7 +747,7 @@ def build_from_checkpoint(path, device='cpu'):
         raise ValueError('Unknown checkpoint task')
     model.load_state_dict(checkpoint['model'], strict=True)
     if meta['task'] == 'segmentation':
-        evaluated_size = 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1', 'five-land-groups-v1') else SIZE
+        evaluated_size = 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1', 'five-land-groups-v1', 'six-land-groups-v1') else SIZE
         model.inference_tile = int(meta.get('inference_tile', evaluated_size))
         model.freeze_batch_norm = bool(meta.get('freeze_batch_norm', False))
     model.to(device).eval()
@@ -846,8 +850,8 @@ def percentages(mask, codes, valid=None, taxonomy=None):
         if int(code) == 130:
             continue
         count = int(((mask == idx) & valid).sum())
-        if taxonomy in ('hierarchical-landuse-v1', 'five-land-groups-v1'):
-            name = {40: 'Agriculture', 80: 'Water', 50: 'Urban', 110: 'Roads', 10: 'Trees'}[int(code)]
+        if taxonomy in ('hierarchical-landuse-v1', 'five-land-groups-v1', 'six-land-groups-v1'):
+            name = {40: 'Agriculture', 80: 'Water', 50: 'Urban', 110: 'Roads', 10: 'Trees', 60:'Bare ground'}[int(code)]
         else:
             name = OEM_NAMES[int(code)] if taxonomy == 'openearthmap-v1' else ESA[int(code)][0]
         items.append({'land_type': name, 'percentage': round(100 * count / size, 2),
