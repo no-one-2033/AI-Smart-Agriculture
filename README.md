@@ -139,6 +139,20 @@ Land-cover segmentation does not predict soil quality or cultivation suitability
 
 ## Native-resolution refinement
 
+### Five requested headings and direct tree supervision
+
+`python landuse.py five --parent segmentation_20261119_100636_255579.pt --epochs 3 --batch 8` initializes a five-channel head from the original OEM model, preserving its learned tree channel. OpenEarthMap canopy now directly supervises Trees; the earlier six-heading adaptation ignored or weakly supervised it and regressed on a forest image. Bare/rangeland OEM reference pixels and GID residual labels are ignored, never turned into an extra prediction category. Source images and historical references are preserved.
+
+The model outputs exactly Agriculture, Water, Urban, Roads and Trees. Its dashboard defaults to assigning every pixel; confidence rejection is optional. The five-heading source-reference protocol is versioned `five-land-groups-v1`, so its scores cannot be compared directly with old six-class scores. Canopy is a Trees cover proxy and does not establish the Forest subtype or distinguish orchards reliably.
+
+Training uses all cached training tiles, 512-pixel context, mixed-resolution augmentation and fixed normalization statistics. Validation selects by 0.4 OEM + 0.4 GID + 0.2 reduced-detail mean IoU, rejecting epochs with an OEM Trees IoU drop greater than 0.03. The initial transferred model is retained if no epoch improves this rule. `results/five_groups_report.json` records selected epoch, actual training history, separate source scores, native comparison and reduced-detail comparison. The supplied failure image is never read by the training command. Resume with the identical command plus `--resume`; `five_groups_resume.pt` rejects changed protocols.
+
+To repeat the new comparison without training, run `python landuse.py five-evaluate --parent FIVE_CHECKPOINT_FILENAME.pt --batch 8`. The frozen six-heading diagnostic tool deliberately rejects a five-heading checkpoint instead of scoring it against incompatible labels.
+
+Incremental updates of this model preserve 512-pixel detail for fresh data and replay, use the same direct canopy mapping, and require every category's anchor IoU to remain within the requested tolerance for automatic promotion. A better average cannot hide a collapse in Trees. Candidate reports include the before/after category scores; manual selection remains explicit.
+
+### Historical six-heading experiments
+
 Continue the selected six-heading land-use checkpoint with `python landuse.py train --refine --epochs 8 --batch 4 --patience 3`. This keeps 512-pixel imagery and one-pixel mask detail, uses the existing training sources, starts at learning rate 0.00002, preserves the parent checkpoint, and saves a separate resumable candidate. Add `--resume` with the same protocol to recover an interrupted run.
 
 The old validation fold had no forest reference pixels. Refinement therefore reserves one complete forest-containing former training scene for retention validation (initial 20-scene snapshot: 5,391 training / 1,007 validation / 979 comparison tiles; expanded 37-scene snapshot: 8,644 / 1,007 / 979). The parent already saw this retention scene: it is not a new unseen test. The checkpoint records that scene, and future incremental replay keeps it out of training. Protected diagnostic/challenge images are checked before refinement begins. Original image/mask source files and original source partitions are not rewritten.
@@ -157,4 +171,4 @@ Native refinement now uses conservative partial supervision for ambiguous OpenEa
 
 `python landuse.py robust --parent CHECKPOINT_FILENAME --epochs 3 --batch 8` performs a bounded mixed-resolution fine-tune. Half the training inputs are expected to be reduced to 128/192/256/384 pixels and enlarged back to 512; reference masks retain their exact geometry. Batch-normalization statistics remain fixed while convolution and affine parameters learn. A separate 192-image validation stress subset uses 160-pixel RGB detail with unchanged references. Selection weights native validation IoU by 0.7 and stress validation IoU by 0.3. This is a research selection rule, not an independently approved acceptance criterion. Native and degraded views of the same images are correlated and must not be treated as independent test samples.
 
-Robustness checkpoints use `landuse_robust_resume.pt`; repeat the same parent/epochs/batch with `--resume` to recover. The saved protocol signature rejects changed source snapshots or settings. Other is displayed in tan; model Uncertain remains gray. The classification hierarchy and the six segmentation headings are unchanged.
+Historical robustness checkpoints use `landuse_robust_resume.pt`; repeat the same parent/epochs/batch with `--resume` to recover. The saved protocol signature rejects changed source snapshots or settings. These six-channel models remain available for audit; their residual channel is excluded from current public category reports. Use the five-heading model for the requested category set.

@@ -329,8 +329,9 @@ class CuratedClassification(Dataset):
 
 
 class CuratedSegmentation(Dataset):
-    def __init__(self, records, codes, train=True):
+    def __init__(self, records, codes, train=True, size=t.SIZE):
         self.records, self.train = records, train
+        self.size = size
         self.lookup = np.full(256, 255, dtype=np.uint8)
         for i, code in enumerate(codes):
             self.lookup[int(code)] = i
@@ -343,8 +344,8 @@ class CuratedSegmentation(Dataset):
         row = self.records[n]
         from PIL import ImageOps
         with Image.open(t.ROOT / row['image']) as im, Image.open(t.ROOT / row['mask']) as mask:
-            im = im.convert('RGB').resize((t.SIZE, t.SIZE), Image.Resampling.BILINEAR)
-            mask = mask.resize((t.SIZE, t.SIZE), Image.Resampling.NEAREST)
+            im = im.convert('RGB').resize((self.size, self.size), Image.Resampling.BILINEAR)
+            mask = mask.resize((self.size, self.size), Image.Resampling.NEAREST)
             if self.train and random.random() < 0.5:
                 im, mask = ImageOps.mirror(im), ImageOps.mirror(mask)
             y = self.lookup[np.asarray(mask, dtype=np.uint8)]
@@ -357,6 +358,12 @@ def choose_replay(ids, count, seed):
     ids = np.asarray(ids)
     rng = np.random.default_rng(seed)
     return list(map(int, rng.choice(ids, min(count, len(ids)), replace=False)))
+
+
+def class_scores_preserved(before, after, tolerance):
+    return len(before) == len(after) and bool(before) and all(
+        a is not None and b is not None and math.isfinite(a) and math.isfinite(b) and b + tolerance >= a
+        for a, b in zip(before, after))
 
 
 def run_mlflow(kind, old_file, new_file, config, old_score, new_score, new_val_score, approved):
@@ -410,7 +417,7 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
         criterion = nn.CrossEntropyLoss()
         score_key = 'macro_f1'
     else:
-        if meta.get('taxonomy') == 'hierarchical-landuse-v1':
+        if meta.get('taxonomy') in ('hierarchical-landuse-v1', 'five-land-groups-v1'):
             from landuse import incremental_data
             original, split, mapping, codes, _ = incremental_data(meta)
         elif meta.get('taxonomy') == 'openearthmap-v1':
@@ -427,12 +434,13 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
                 unknown = set(map(int, np.unique(np.asarray(mask)))) - set(codes) - {0}
             if unknown:
                 raise ValueError(f'Mask classes absent from baseline vocabulary: {sorted(unknown)}')
-        replay = t.SegmentationData(original, choose_replay(split['train'], max(0, replay_count - len(previous)), t.SEED), mapping, codes, train=True)
-        anchor_size = 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1') else t.SIZE
+        anchor_size = 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1', 'five-land-groups-v1') else t.SIZE
+        update_size = anchor_size if meta.get('taxonomy') == 'five-land-groups-v1' else t.SIZE
+        replay = t.SegmentationData(original, choose_replay(split['train'], max(0, replay_count - len(previous)), t.SEED), mapping, codes, train=True, size=update_size)
         validation = t.SegmentationData(original, split['val'], mapping, codes, train=False, size=anchor_size)
-        custom_train = CuratedSegmentation(fresh, codes)
-        previous_train = CuratedSegmentation(previous, codes)
-        custom_val = CuratedSegmentation(new_val, codes, train=False) if new_val else None
+        custom_train = CuratedSegmentation(fresh, codes, size=update_size)
+        previous_train = CuratedSegmentation(previous, codes, size=update_size)
+        custom_val = CuratedSegmentation(new_val, codes, train=False, size=update_size) if new_val else None
         evaluation = lambda model, loader: t.seg_confusion(model, loader, device, len(codes))['mean_iou']
         criterion = nn.CrossEntropyLoss(ignore_index=255)
         score_key = 'mean_iou'
@@ -442,7 +450,9 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
         raise ValueError('No training images')
     train_loader = t.dl(train_set, batch, True)
     val_loader = t.dl(validation, batch, False)
-    score_before = evaluation(old_model, val_loader)
+    five_heading = kind == 'segmentation' and meta.get('taxonomy') == 'five-land-groups-v1'
+    anchor_before = t.seg_confusion(old_model, val_loader, device, len(codes)) if five_heading else None
+    score_before = anchor_before['mean_iou'] if five_heading else evaluation(old_model, val_loader)
     candidate, _ = t.build_from_checkpoint(t.MODELS / old_file, device=device)
     candidate.train()
     optimizer = torch.optim.AdamW(candidate.parameters(), lr=lr, weight_decay=1e-4)
@@ -464,11 +474,15 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
         if stale >= patience:
             break
     candidate.load_state_dict(best_weights)
-    score_after = evaluation(candidate, val_loader)
+    anchor_after = t.seg_confusion(candidate, val_loader, device, len(codes)) if five_heading else None
+    score_after = anchor_after['mean_iou'] if five_heading else evaluation(candidate, val_loader)
     new_score = evaluation(candidate, t.dl(custom_val, batch, False)) if custom_val else None
     previous_new_score = evaluation(old_model, t.dl(custom_val, batch, False)) if custom_val else None
     approved = math.isfinite(score_before) and math.isfinite(score_after) and (score_after + tolerance >= score_before) and (
         new_score is None or previous_new_score is None or new_score + tolerance >= previous_new_score)
+    class_gate = class_scores_preserved(anchor_before['per_class_iou'], anchor_after['per_class_iou'], tolerance) if five_heading else None
+    if five_heading:
+        approved = approved and class_gate
     candidate_meta = dict(meta)
     candidate_meta.update({'updated_from': old_file, 'update_utc': utc(),
                            'trained_curated_ids': sorted(trained | {r['id'] for r in fresh}),
@@ -482,6 +496,9 @@ def update_model(kind, epochs, lr, batch, replay_count, patience, tolerance, min
               'replay_records': len(replay) + len(previous), 'curated_replay': len(previous), 'anchor_before': score_before, 'anchor_after': score_after,
               'new_val_before': previous_new_score, 'new_val_after': new_score,
               'promotion_gate_passed': approved, 'auto_promoted': bool(approved and auto_promote),
+              'anchor_per_class_iou_before': anchor_before['per_class_iou'] if five_heading else None,
+              'anchor_per_class_iou_after': anchor_after['per_class_iou'] if five_heading else None,
+              'per_class_gate_passed': class_gate,
               'metric': score_key, 'validated_utc': utc()}
     output = t.RESULTS / f'{kind}_update_{int(time.time())}.json'
     output.write_text(json.dumps(report, indent=2), encoding='utf-8')

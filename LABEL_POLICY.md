@@ -12,7 +12,7 @@ This is a documented working convention, not independently approved ground truth
 | Roads | Highway |
 | Trees | Forest |
 
-Keep **Other** for supported land outside these headings and **Uncertain** for model abstention. Unknown reference pixels use mask value 255 and are excluded from scoring; they are not Other.
+The current five-heading protocol has exactly Agriculture, Water, Urban, Roads and Trees as model outputs. It has no Other output. Every pixel receives a heading by default. An optional confidence threshold can leave low-confidence pixels unassigned; it must not substitute for correcting wrong predictions. Unknown reference pixels use mask value 255 and are excluded from scoring; they are not prediction categories.
 
 ## Cover and use must not be confused
 
@@ -35,6 +35,8 @@ For new reference annotations, store physical cover and functional use separatel
 
 ## Existing public references
 
-OpenEarthMap and GID labels are used with explicit conversions. Ambiguous OpenEarthMap canopy/rangeland pixels are ignored for functional land-use scoring. GID garden/crop/meadow labels enter the requested Agriculture grouping. Public references remain source-provided and pending independent review; their presence does not establish correctness for an unfamiliar local scene.
+OpenEarthMap and GID labels are used with explicit conversions. In `five-land-groups-v1`, OpenEarthMap canopy directly supervises Trees, agriculture supervises Agriculture, water supervises Water, roads supervise Roads, and developed surface/buildings supervise Urban. Bare land and rangeland are ignored in references because these annotations do not establish a requested heading. GID garden/crop/meadow labels enter Agriculture, forest enters Trees, and residual shrub labels are ignored. The five-channel model still assigns every image pixel to a requested heading; unsupported surfaces can therefore be assigned incorrectly.
 
-Native refinement now uses conservative partial supervision for ambiguous OpenEarthMap cover. Canopy pixels allow Agriculture, Urban, Trees or Other; rangeland pixels allow Agriculture or Other. A 0.25-weight set loss penalizes incompatible predictions without inventing a single functional-use reference. Unknown reference pixels remain excluded from evaluation. This changes training only; the reporting classes and the frozen reference masks remain unchanged. Resume checkpoints record this loss protocol and reject an incompatible older refinement state.
+Canopy is a physical-cover proxy for Trees, not proof of the Forest subtype. An orchard may still be classified as Trees. The image-level EuroSAT classifier is the only model with the ten named subtypes; no pixel-level subtype accuracy is claimed. Public references remain source-provided and pending independent review.
+
+Historical six-heading checkpoints used ignored or partially supervised canopy, allowing Agriculture, Urban, Trees or Other. These checkpoints showed a severe forest regression on a user image. They remain available for reproducibility, but their label policy and six-class evaluation scores do not describe the new five-heading model. Frozen diagnostic references are preserved unchanged; the new protocol uses separately remapped source references and records its version.

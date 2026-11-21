@@ -27,6 +27,41 @@ GID_TO_ROOT = np.array([255, 2, 2, 2, 3, 0, 0, 0, 0, 4, 5, 0, 0, 1, 1, 1], dtype
 # OEM tree canopy may be orchard or forest; rangeland can be grass or shrub.
 # Ignore ambiguous supervision rather than incorrectly label orchards as forest.
 OEM_TO_ROOT = torch.tensor([5, 255, 2, 3, 255, 1, 0, 2])
+# Versioned five-heading protocol: canopy directly supervises Trees. Bare/rangeland
+# lack a reliable heading and are ignored in references, never a sixth prediction.
+FIVE_TAXONOMY = 'five-land-groups-v1'
+FIVE_CODES = CODES[:5]
+FIVE_OEM = np.array([255, 255, 255, 2, 3, 4, 1, 0, 2], dtype='uint8')
+
+
+def five_labels(labels, source):
+    labels = np.asarray(labels)
+    if source == 'oem':
+        if not set(np.unique(labels)) <= set(range(9)):
+            raise ValueError('Invalid OpenEarthMap source labels')
+        return FIVE_OEM[labels].astype('int64')
+    if source != 'gid' or not set(np.unique(labels)) <= {0, 1, 2, 3, 4, 5, 255}:
+        raise ValueError('Invalid GID root labels')
+    return np.where(labels < 5, labels, 255).astype('int64')
+
+
+def five_from_oem(model):
+    """Transfer the trained eight-class body and compatible classifier channels."""
+    if model.head[-1].out_channels != 8:
+        raise ValueError('Five-heading initialization requires the original OEM head')
+    old = model.head[-1]
+    head = nn.Conv2d(old.in_channels, 5, old.kernel_size, bias=old.bias is not None).to(old.weight.device)
+    with torch.no_grad():
+        # Urban combines developed surface and building channels; subsequent training
+        # learns the merged boundary. Tree weights are copied, not randomly reset.
+        for target, sources in enumerate([[6], [5], [2, 7], [3], [4]]):
+            head.weight[target].copy_(old.weight[sources].mean(0))
+            if old.bias is not None:
+                head.bias[target].copy_(old.bias[sources].mean(0))
+    model.head[-1] = head
+    model.inference_tile = 512
+    model.freeze_batch_norm = True
+    return model
 
 
 def url_json(url):
@@ -220,15 +255,27 @@ class GIDData(torch.utils.data.Dataset):
 
 
 class PartialOEM(torch.utils.data.Dataset):
-    def __init__(self, rows, training=False):
+    def __init__(self, rows, training=False, five_groups=False):
         self.data = im.OEMData(rows, training)
+        self.five_groups = five_groups
     def __len__(self):
         return len(self.data)
     def __getitem__(self, i):
         image, labels = self.data[i]
-        target = OEM_TO_ROOT[labels.clamp(0, 7)]
+        lut = torch.from_numpy(FIVE_OEM[1:].astype('int64')) if self.five_groups else OEM_TO_ROOT
+        target = lut[labels.clamp(0, 7)]
         target[labels == 255] = 255
         return image, target
+
+
+class FiveGID(torch.utils.data.Dataset):
+    def __init__(self, rows):
+        self.data = GIDData(rows)
+    def __len__(self):
+        return len(self.data)
+    def __getitem__(self, i):
+        image, target = self.data[i]
+        return image, torch.where(target < 5, target, 255)
 
 
 def datasets():
@@ -256,6 +303,7 @@ def incremental_data(meta):
     if retention_scene:
         state = dict(state, records=[dict(row, fold='val') if row['scene'] == retention_scene else row for row in state['records']])
     parts = im.partitions(oem)
+    codes_for_model = FIVE_CODES if meta.get('taxonomy') == FIVE_TAXONOMY else CODES
     records, split = [], {}
     for i, fold in enumerate(['train', 'val', 'test']):
         start = len(records)
@@ -271,13 +319,16 @@ def incremental_data(meta):
             cache = im.CACHE if row['source'] == 'oem' else ROOT
             with Image.open(cache / f'{ident}.jpg') as image, Image.open(cache / f'{ident}.png') as mask:
                 pixels = np.asarray(mask)
-                labels = (np.array([255, 5, 255, 2, 3, 255, 1, 0, 2], dtype='uint8')[pixels]
-                          if row['source'] == 'oem' else pixels)
+                if meta.get('taxonomy') == FIVE_TAXONOMY:
+                    labels = five_labels(pixels, row['source'])
+                else:
+                    labels = (np.array([255, 5, 255, 2, 3, 255, 1, 0, 2], dtype='uint8')[pixels]
+                              if row['source'] == 'oem' else pixels)
                 codes = np.zeros_like(labels)
-                for label, code in enumerate(CODES):
+                for label, code in enumerate(codes_for_model):
                     codes[labels == label] = code
-                return {'image': image.copy(), 'mask': Image.fromarray(codes)}
-    return Raw(), split, {code: code for code in CODES}, CODES, 'land-use application codes'
+                return {'image': image.copy(), 'mask': Image.fromarray(codes.astype('uint8'))}
+    return Raw(), split, {code: code for code in codes_for_model}, codes_for_model, 'land-use application codes'
 
 
 def refinement_state(state, retention_scene=None):
@@ -321,9 +372,10 @@ class PartialLandUseLoss(nn.Module):
 
 class NativeLandUse(torch.utils.data.Dataset):
     """Train at the same 512-pixel context used by validation and deployment."""
-    def __init__(self, gid, oem, training=True, low_resolution=False):
+    def __init__(self, gid, oem, training=True, low_resolution=False, five_groups=False):
         self.training = training
         self.low_resolution = low_resolution
+        self.five_groups = five_groups
         self.rows = [dict(row, source='gid') for row in gid if row['fold'] == 'train']
         self.rows += [dict(row, source='oem') for row in im.partitions(oem)[0]]
         if not self.rows:
@@ -352,7 +404,9 @@ class NativeLandUse(torch.utils.data.Dataset):
         cache = ROOT if row['source'] == 'gid' else im.CACHE
         with Image.open(cache / (row['id'] + '.jpg')) as image, Image.open(cache / (row['id'] + '.png')) as mask:
             image = image.convert('RGB'); labels = np.asarray(mask).copy()
-        if row['source'] == 'oem':
+        if self.five_groups:
+            labels = five_labels(labels, row['source'])
+        elif row['source'] == 'oem':
             if not set(np.unique(labels)) <= set(range(9)):
                 raise ValueError('Invalid OpenEarthMap label codes')
             labels = np.array([255, 5, 7, 2, 3, 6, 1, 0, 2], dtype='uint8')[labels]
@@ -693,8 +747,164 @@ def robust_fit(parent_filename, epochs=3, batch=8, resume=False):
     print('ROBUST_TRAINING_COMPLETE',path.name,'comparison',comparison['mean_iou'],'stress',stress_comparison['mean_iou'],flush=True)
 
 
+def five_fit(parent_filename, epochs=3, batch=8, resume=False):
+    """Restore hard canopy supervision with exactly five learned output channels.
+
+    References are protocol v1, different from all historical six-class scores.
+    The user's uploaded failure image is never read by this training command.
+    """
+    import pipeline as registry_io
+    if epochs < 1 or batch < 1 or parent_filename not in {r['file'] for r in registry_io.read_registry().get('segmentation', [])}:
+        raise ValueError('Five-heading training needs a registered OEM parent and positive epochs/batch')
+    t.seed_all(); device = t.device_name()
+    torch.set_num_threads(4)
+    model, parent_meta = t.build_from_checkpoint(t.MODELS / parent_filename, device)
+    if parent_meta.get('taxonomy') != 'openearthmap-v1' or parent_meta['class_codes'] != im.CODES:
+        raise ValueError('Use the original directly supervised eight-class OEM parent')
+    model = five_from_oem(model)
+    state = json.loads((ROOT / 'manifest.json').read_text())
+    oem = json.loads((im.CACHE / 'manifest.json').read_text())
+    if oem['revision'] != parent_meta['dataset_revision'] or len(state['scenes']) != state['expected_scenes']:
+        raise ValueError('Source snapshot mismatch or incomplete scene preparation')
+    policy = json.loads((ROOT / 'refinement_split.json').read_text())
+    if policy['gid_revision'] != state['revision']:
+        raise ValueError('Pinned retention source revision changed')
+    state, retention = refinement_state(state, policy['retention_scene'])
+    parts = im.partitions(oem)
+    training = NativeLandUse(state['records'], oem, low_resolution=True, five_groups=True)
+    def references(fold, index):
+        return [PartialOEM(parts[index], five_groups=True), FiveGID([r for r in state['records'] if r['fold'] == fold])]
+    validation = references('val', 1)
+    testing = references('test', 2)
+    def loader(data, shuffle=False):
+        # Windows workers each load CUDA libraries; several persistent validation
+        # pools exhausted this laptop's paging file. Single-process decoding is
+        # bounded and avoids retaining separate pools for each benchmark view.
+        return torch.utils.data.DataLoader(data, batch_size=batch, shuffle=shuffle, num_workers=0,
+                                          pin_memory=device.type == 'cuda')
+    train_loader = loader(training, True)
+    val_loaders = [loader(ds) for ds in validation]
+    indices = []
+    rng = random.Random(42)
+    for ds, offset in [(validation[0], 0), (validation[1], len(validation[0]))]:
+        indices.extend(offset+i for i in rng.sample(range(len(ds)), min(96, len(ds))))
+    stress_loader = loader(ResolutionStress(torch.utils.data.ConcatDataset(validation), indices))
+    def measure():
+        sources = [t.seg_confusion(model, dl, device, 5) for dl in val_loaders]
+        stress = t.seg_confusion(model, stress_loader, device, 5)
+        score = .4 * sources[0]['mean_iou'] + .4 * sources[1]['mean_iou'] + .2 * stress['mean_iou']
+        return {'oem': sources[0], 'gid': sources[1], 'stress': stress, 'selection_score': score}
+    baseline = measure()
+    best = baseline; best_epoch = 0
+    best_state = {k:v.detach().cpu().clone() for k,v in model.state_dict().items()}
+    counts = np.array([r['counts'][:5] for r in state['records'] if r['fold'] == 'train']).sum(0)
+    for row in parts[0]:
+        for source, target_class in enumerate(FIVE_OEM):
+            if target_class != 255:
+                counts[target_class] += row['counts'][source]
+    if (counts < 1000).any():
+        raise ValueError('A requested category lacks training supervision')
+    weights = np.sqrt(counts.sum() / counts); weights = np.clip(weights / weights.mean(), .4, 3)
+    criterion = im.BalancedLoss(torch.tensor(weights, device=device, dtype=torch.float32))
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-5, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+    scaler = t.new_scaler(device.type == 'cuda')
+    signature = hashlib.sha256(json.dumps([FIVE_TAXONOMY, parent_filename, oem['revision'], state['revision'],
+        sorted(state['scenes']), retention, epochs, batch, FIVE_OEM.tolist()]).encode()).hexdigest()
+    resume_path = t.MODELS / 'five_groups_resume.pt'
+    start = 0; history = []
+    if resume and resume_path.exists():
+        saved = torch.load(resume_path, map_location='cpu', weights_only=True)
+        if saved['signature'] != signature:
+            raise ValueError('Five-heading resume protocol mismatch')
+        model.load_state_dict(saved['model']); optimizer.load_state_dict(saved['optimizer'])
+        scheduler.load_state_dict(saved['scheduler']); scaler.load_state_dict(saved['scaler'])
+        start, history, best, best_epoch, best_state, baseline = [saved[k] for k in ['epoch', 'history', 'best', 'best_epoch', 'best_state', 'baseline']]
+    print('FIVE_BASELINE', json.dumps(baseline), 'train', len(training), flush=True)
+    for epoch in range(start, epochs):
+        loss = t.train_epoch(model, train_loader, optimizer, device, scaler, criterion, seg=True)
+        measured = measure()
+        if not np.isfinite(loss) or not np.isfinite(measured['selection_score']):
+            raise ValueError('Non-finite five-heading training result')
+        # The previous protocol lost tree recognition. Do not select another epoch
+        # that sacrifices OEM tree IoU for improvements on the coarser GID source.
+        tree_retained = measured['oem']['per_class_iou'][4] >= baseline['oem']['per_class_iou'][4] - .03
+        if tree_retained and measured['selection_score'] > best['selection_score'] + 1e-4:
+            best, best_epoch = measured, epoch + 1
+            best_state = {k:v.detach().cpu().clone() for k,v in model.state_dict().items()}
+        scheduler.step()
+        history.append({'epoch':epoch+1, 'loss':loss, 'oem_miou':measured['oem']['mean_iou'],
+            'gid_miou':measured['gid']['mean_iou'], 'oem_tree_iou':measured['oem']['per_class_iou'][4],
+            'stress_miou':measured['stress']['mean_iou'], 'selection_score':measured['selection_score'], 'tree_retained':tree_retained})
+        print('FIVE_EPOCH', json.dumps(history[-1]), flush=True)
+        payload = {'model':model.state_dict(), 'optimizer':optimizer.state_dict(), 'scheduler':scheduler.state_dict(),
+            'scaler':scaler.state_dict(), 'signature':signature, 'epoch':epoch+1, 'history':history,
+            'best':best, 'best_epoch':best_epoch, 'best_state':best_state, 'baseline':baseline}
+        temp = resume_path.with_suffix('.tmp'); torch.save(payload, temp); temp.replace(resume_path)
+        t.save_rows(t.RESULTS / 'five_groups_history.csv', history)
+    model.load_state_dict(best_state)
+    test_parts = [t.seg_confusion(model, loader(ds), device, 5) for ds in testing]
+    test_data = torch.utils.data.ConcatDataset(testing)
+    test = t.seg_confusion(model, loader(test_data), device, 5)
+    test_stress = t.seg_confusion(model, loader(ResolutionStress(test_data)), device, 5)
+    metadata = {k:v for k,v in parent_meta.items() if not k.startswith('test_')}
+    metadata.update(taxonomy=FIVE_TAXONOMY, class_codes=FIVE_CODES, class_names=NAMES[:5],
+        source='OpenEarthMap hard canopy + GID-15, five requested headings', updated_from=parent_filename,
+        gid_revision=state['revision'], gid_scenes=sorted(state['scenes']), freeze_batch_norm=True, inference_tile=512,
+        default_confidence_threshold=0.0, reference_protocol=FIVE_TAXONOMY)
+    metadata['dataset_fingerprint'] = hashlib.sha256(json.dumps([FIVE_TAXONOMY, state['revision'], oem['revision'], sorted(state['scenes'])]).encode()).hexdigest()
+    metadata['training_config'] = {'epochs_completed':len(history), 'selected_epoch':best_epoch, 'batch':batch, 'lr':1e-5,
+        'train_samples':len(training), 'native_resolution':512, 'freeze_batch_norm':True,
+        'retention_scene':retention, 'retention_previously_seen_by_prior_gid_models':True,
+        'label_policy':'OEM canopy -> Trees; bare/rangeland ignored; GID residual ignored; exactly five outputs',
+        'selection_rule':'0.4 OEM + 0.4 GID + 0.2 reduced-detail validation IoU, OEM tree IoU drop at most 0.03',
+        'low_resolution_augmentation':'50% RGB downsample 128/192/256/384 then upsample; labels unchanged'}
+    path = t.record_checkpoint('segmentation', model, metadata, best['selection_score'], deploy=False)
+    report = {'checkpoint':path.name, 'protocol':FIVE_TAXONOMY, 'meta':metadata, 'baseline_validation':baseline,
+        'best_validation':best, 'history':history, 'heldout':test, 'heldout_stress':test_stress,
+        'heldout_oem':test_parts[0], 'heldout_gid':test_parts[1],
+        'split_sizes':[len(training), sum(map(len, validation)), len(test_data)],
+        'limitations':'New five-heading reference protocol; not comparable to historical six-class scores. Source locations held out from gradient training; repeated development comparisons, not an independent acceptance test. Canopy is a cover proxy, not proof of forest use. Uploaded user image excluded.'}
+    report_path = t.RESULTS / 'five_groups_report.json'; report_path.write_text(json.dumps(report, indent=2))
+    mlflow = t.configure_tracking('segmentation')
+    with mlflow.start_run(run_name='five_headings_direct_tree_supervision'):
+        mlflow.log_params(metadata['training_config'])
+        mlflow.log_metrics({'validation_selection':best['selection_score'], 'comparison_miou':test['mean_iou'],
+            'comparison_tree_iou':test['per_class_iou'][4], 'stress_comparison_miou':test_stress['mean_iou']})
+        mlflow.log_artifact(str(path), 'model'); mlflow.log_artifact(str(report_path), 'evaluation')
+    print('FIVE_TRAINING_COMPLETE', path.name, json.dumps(test), flush=True)
+
+
+def five_evaluate(filename, batch=8):
+    """Repeat five-heading evaluation without rewriting frozen six-class references."""
+    import pipeline as registry_io
+    if batch < 1 or filename not in {r['file'] for r in registry_io.read_registry().get('segmentation', [])}:
+        raise ValueError('Use a registered five-heading checkpoint and positive batch size')
+    device = t.device_name(); torch.set_num_threads(4)
+    model, meta = t.build_from_checkpoint(t.MODELS / filename, device)
+    if meta.get('taxonomy') != FIVE_TAXONOMY or meta['class_codes'] != FIVE_CODES:
+        raise ValueError('This comparison requires five-land-groups-v1')
+    state = json.loads((ROOT / 'manifest.json').read_text())
+    oem = json.loads((im.CACHE / 'manifest.json').read_text())
+    if (state['revision'], oem['revision']) != (meta['gid_revision'], meta['dataset_revision']) or not set(meta['gid_scenes']) <= set(state['scenes']):
+        raise ValueError('Recorded comparison sources are unavailable')
+    parts = im.partitions(oem)
+    data = [PartialOEM(parts[2], five_groups=True),
+            FiveGID([r for r in state['records'] if r['fold'] == 'test' and r['scene'] in meta['gid_scenes']])]
+    def score(ds):
+        return t.seg_confusion(model, torch.utils.data.DataLoader(ds, batch_size=batch, num_workers=0), device, 5)
+    combined = torch.utils.data.ConcatDataset(data)
+    report = {'checkpoint':filename, 'protocol':FIVE_TAXONOMY, 'dataset_fingerprint':meta['dataset_fingerprint'],
+              'samples':len(combined), 'oem':score(data[0]), 'gid':score(data[1]),
+              'native':score(combined), 'reduced_detail':score(ResolutionStress(combined)),
+              'scope':'Repeated source-location comparison, not a new independent acceptance test'}
+    path = t.RESULTS / (Path(filename).stem + '_five_evaluation.json')
+    path.write_text(json.dumps(report, indent=2)); print(path, json.dumps(report), flush=True)
+    return report
+
+
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(); parser.add_argument('action', choices=['prepare', 'fine-masks', 'train', 'calibrate', 'robust'])
+    parser = argparse.ArgumentParser(); parser.add_argument('action', choices=['prepare', 'fine-masks', 'train', 'calibrate', 'robust', 'five', 'five-evaluate'])
     parser.add_argument('--epochs', type=int, default=8); parser.add_argument('--batch', type=int, default=8)
     parser.add_argument('--patience', type=int, default=3)
     parser.add_argument('--train-per-worker', type=int, default=2)
@@ -703,7 +913,11 @@ if __name__ == '__main__':
     parser.add_argument('--parent', help='Registered checkpoint filename to refine without changing the active dashboard model')
     parser.add_argument('--calibration-images', type=int, default=384)
     args = parser.parse_args()
-    if args.action == 'prepare':
+    if args.action == 'five-evaluate':
+        five_evaluate(args.parent, args.batch)
+    elif args.action == 'five':
+        five_fit(args.parent, args.epochs, args.batch, args.resume)
+    elif args.action == 'prepare':
         prepare(args.train_per_worker)
     elif args.action == 'robust':
         robust_fit(args.parent, args.epochs, args.batch, args.resume)

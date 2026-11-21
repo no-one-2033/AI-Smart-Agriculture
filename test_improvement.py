@@ -13,6 +13,73 @@ import landuse
 
 
 class ImprovementTests(unittest.TestCase):
+    def test_five_heading_update_gate_catches_tree_collapse_despite_average_gain(self):
+        before = [.3,.3,.3,.3,.8]
+        after = [.8,.8,.8,.8,.1]
+        self.assertGreater(np.mean(after),np.mean(before))
+        self.assertFalse(pipeline.class_scores_preserved(before,after,.005))
+        self.assertTrue(pipeline.class_scores_preserved(before,[.31,.31,.31,.31,.8],.005))
+        self.assertFalse(pipeline.class_scores_preserved(before,[.3,.3,.3,.3,None],.005))
+    def test_five_heading_canopy_is_direct_tree_supervision(self):
+        raw = np.arange(9, dtype='uint8').reshape(3, 3)
+        labels = landuse.five_labels(raw, 'oem')
+        np.testing.assert_array_equal(labels.ravel(), [255,255,255,2,3,4,1,0,2])
+        scores = torch.zeros(1, 5, 1, 1, requires_grad=True)
+        nn.CrossEntropyLoss()(scores, torch.tensor([[[int(labels[1,2])]]])).backward()
+        self.assertLess(scores.grad[0,4,0,0], 0)
+        self.assertTrue((scores.grad[0,:4,0,0] > 0).all())
+
+    def test_five_heading_ignores_unsupported_reference_not_predictions(self):
+        np.testing.assert_array_equal(landuse.five_labels(np.array([0,1,2,3,4,5,255]), 'gid'),
+                                      [0,1,2,3,4,255,255])
+        rows = t.percentages(np.arange(5, dtype='uint8')[None], landuse.FIVE_CODES, taxonomy=landuse.FIVE_TAXONOMY)
+        self.assertEqual({r['land_type'] for r in rows}, set(t.HIERARCHY))
+        self.assertEqual(sum(r['pixels'] for r in rows), 5)
+        self.assertEqual(sum(r['percentage'] for r in rows), 100)
+
+    def test_five_heading_transfer_preserves_tree_channel(self):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__(); self.head = nn.Sequential(nn.Conv2d(3, 8, 1))
+        model = Model()
+        weights, bias = model.head[-1].weight.detach().clone(), model.head[-1].bias.detach().clone()
+        model = landuse.five_from_oem(model)
+        self.assertEqual(model.head[-1].out_channels, 5)
+        torch.testing.assert_close(model.head[-1].weight[4], weights[4])
+        torch.testing.assert_close(model.head[-1].bias[4], bias[4])
+        torch.testing.assert_close(model.head[-1].weight[0], weights[6])
+        with self.assertRaises(ValueError):
+            landuse.five_from_oem(model)
+
+    def test_five_heading_replay_uses_the_same_canopy_policy(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); gid = root/'gid'; oem = root/'oem'; gid.mkdir(); oem.mkdir()
+            (gid/'manifest.json').write_text(json.dumps({'revision':'g','scenes':[],'records':[]}))
+            (oem/'manifest.json').write_text(json.dumps({'revision':'o','records':[]}))
+            Image.new('RGB',(3,1)).save(oem/'sample.jpg')
+            Image.fromarray(np.array([[5,1,7]],dtype='uint8')).save(oem/'sample.png')
+            meta = {'taxonomy':landuse.FIVE_TAXONOMY,'gid_revision':'g','dataset_revision':'o',
+                    'gid_scenes':[],'dataset_fingerprint':'five'}
+            with patch.object(landuse,'ROOT',gid), patch.object(im,'CACHE',oem), patch.object(im,'partitions',return_value=([{'id':'sample'}],[],[])):
+                data, split, _, codes, _ = landuse.incremental_data(meta)
+                np.testing.assert_array_equal(np.asarray(data[0]['mask']), [[10,0,40]])
+                self.assertEqual(split['train'], [0])
+                self.assertEqual(codes, [40,80,50,110,10])
+
+    def test_curated_updates_can_preserve_five_heading_pixel_detail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            Image.new('RGB',(512,512)).save(root/'image.png')
+            labels = np.full((512,512),40,dtype='uint8'); labels[:,255] = 10
+            Image.fromarray(labels).save(root/'mask.png')
+            with patch.object(t,'ROOT',root):
+                image, mask = pipeline.CuratedSegmentation([{'image':'image.png','mask':'mask.png'}],
+                    landuse.FIVE_CODES,train=False,size=512)[0]
+            self.assertEqual(tuple(image.shape), (3,512,512))
+            self.assertTrue((mask[:,255] == 4).all())
+            self.assertTrue((mask[:,254] == 0).all())
+
     def test_deployment_uses_model_validated_context(self):
         class Model(nn.Module):
             def __init__(self):
@@ -65,19 +132,20 @@ class ImprovementTests(unittest.TestCase):
         self.assertAlmostEqual(sum(groups.values()), 1)
         self.assertAlmostEqual(groups['Agriculture'], .4)
 
-    def test_cover_keeps_other_separate(self):
+    def test_cover_keeps_unmapped_pixels_uncertain(self):
         groups = {r['category']: r['pixels'] for r in t.grouped_cover([
             {'land_type': 'Cropland', 'pixels': 20}, {'land_type': 'Grassland', 'pixels': 10},
             {'land_type': 'Developed space', 'pixels': 5}, {'land_type': 'Roads', 'pixels': 5}])}
         self.assertEqual(groups['Agriculture'], 20)
-        self.assertEqual(groups['Other'], 10)
+        self.assertEqual(groups['Uncertain'], 10)
+        self.assertNotIn('Other', groups)
         self.assertEqual(groups['Urban'], 5)
 
     def test_oem_names_and_main_groups(self):
         rows = t.percentages(np.array([[0, 1, 2]], dtype='uint8'), [30, 40, 50], taxonomy='openearthmap-v1')
         self.assertEqual({row['land_type'] for row in rows}, {'Rangeland', 'Agriculture land', 'Buildings'})
         main = {row['category']: row['pixels'] for row in t.grouped_cover(rows)}
-        self.assertEqual((main['Other'], main['Agriculture'], main['Urban']), (1, 1, 1))
+        self.assertEqual((main['Uncertain'], main['Agriculture'], main['Urban']), (1, 1, 1))
 
     def test_small_image_real_context(self):
         class Model(nn.Module):
@@ -231,14 +299,14 @@ class CalibrationInputTests(unittest.TestCase):
 
 
 class OverlayMeaningTests(unittest.TestCase):
-    def test_other_and_abstained_pixels_have_distinct_colors(self):
+    def test_residual_and_low_confidence_pixels_are_both_uncertain(self):
         image=Image.new('RGB',(2,1))
         mask=np.zeros((1,2),dtype='uint8')
         _,colors,valid=t.render_overlay(image,mask,[130],np.array([[1.,0.]]),.4)
         pixels=np.asarray(colors)
-        np.testing.assert_array_equal(pixels[0,0],[185,172,151])
+        np.testing.assert_array_equal(pixels[0,0],[116,123,137])
         np.testing.assert_array_equal(pixels[0,1],[116,123,137])
-        self.assertEqual(valid.tolist(),[[True,False]])
+        self.assertEqual(valid.tolist(),[[False,False]])
 
 
 class ResolutionRobustnessTests(unittest.TestCase):
@@ -277,3 +345,17 @@ class ResolutionRobustnessTests(unittest.TestCase):
             self.assertEqual(int(model[1].num_batches_tracked),0 if frozen else 1)
             self.assertTrue(model[1].weight.requires_grad)
             self.assertFalse(torch.equal(old,model[0].weight))
+
+
+class FiveCategoryReportingTests(unittest.TestCase):
+    def test_residual_pixels_are_not_renormalized_into_requested_categories(self):
+        mask=np.array([[0,5,1,5]],dtype='uint8')
+        accepted=np.ones(mask.shape,dtype=bool)
+        values=t.percentages(mask,[40,80,50,110,10,130],accepted,'hierarchical-landuse-v1')
+        counts={r['land_type']:r['pixels'] for r in values}
+        shares={r['land_type']:r['percentage'] for r in values}
+        self.assertEqual(set(counts),set(t.HIERARCHY)|{'Uncertain'})
+        self.assertNotIn('Other',counts)
+        self.assertEqual((shares['Agriculture'],shares['Water'],shares['Uncertain']),(25.,25.,50.))
+        self.assertEqual(sum(counts.values()),mask.size)
+        self.assertTrue(accepted.all())

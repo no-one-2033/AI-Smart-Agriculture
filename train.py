@@ -71,12 +71,12 @@ def grouped_probabilities(rows):
 def grouped_cover(rows):
     mapping = {'Agriculture': 'Agriculture', 'Urban': 'Urban', 'Cropland': 'Agriculture', 'Agriculture land': 'Agriculture', 'Buildings': 'Urban', 'Water': 'Water', 'Built-up': 'Urban',
                'Developed space': 'Urban', 'Roads': 'Roads', 'Trees': 'Trees', 'Uncertain': 'Uncertain'}
-    groups = dict.fromkeys([*HIERARCHY, 'Other', 'Uncertain'], 0)
+    groups = dict.fromkeys([*HIERARCHY, 'Uncertain'], 0)
     for row in rows:
-        groups[mapping.get(row['land_type'], 'Other')] += row['pixels']
+        groups[mapping.get(row['land_type'], 'Uncertain')] += row['pixels']
     total = sum(groups.values())
     return [{'category': key, 'pixels': value, 'percentage': round(100 * value / max(total, 1), 2)}
-            for key, value in groups.items()]
+            for key, value in groups.items() if key != 'Uncertain' or value > 0]
 
 
 def stamp():
@@ -743,7 +743,7 @@ def build_from_checkpoint(path, device='cpu'):
         raise ValueError('Unknown checkpoint task')
     model.load_state_dict(checkpoint['model'], strict=True)
     if meta['task'] == 'segmentation':
-        evaluated_size = 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1') else SIZE
+        evaluated_size = 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1', 'five-land-groups-v1') else SIZE
         model.inference_tile = int(meta.get('inference_tile', evaluated_size))
         model.freeze_batch_norm = bool(meta.get('freeze_batch_norm', False))
     model.to(device).eval()
@@ -813,6 +813,15 @@ def segment_large(model, image, device='cpu', tile=None, overlap=64, batch_size=
     return probs.argmax(0).astype('uint8'), probs.max(0)
 
 
+def reportable_pixels(mask, codes, valid=None):
+    # Keep legacy checkpoint channels compatible while rejecting the unrequested residual label.
+    result = np.ones(mask.shape, dtype='bool') if valid is None else np.asarray(valid, dtype='bool').copy()
+    for index, code in enumerate(codes):
+        if int(code) == 130:
+            result &= mask != index
+    return result
+
+
 def render_overlay(image, mask, codes, confidence=None, threshold=0, alpha=0.60):
     base = np.asarray(image.convert('RGB'), dtype='float32')
     rgb_mask = np.zeros_like(base, dtype='float32')
@@ -820,7 +829,7 @@ def render_overlay(image, mask, codes, confidence=None, threshold=0, alpha=0.60)
         color = ESA[int(code)][1].lstrip('#')
         rgb = np.asarray([int(color[i:i + 2], 16) for i in (0, 2, 4)], dtype='float32')
         rgb_mask[mask == index] = rgb
-    use = np.ones(mask.shape, dtype='bool') if confidence is None else confidence >= threshold
+    use = reportable_pixels(mask, codes, None if confidence is None else confidence >= threshold)
     overlay = base.copy()
     overlay[use] = (1 - alpha) * base[use] + alpha * rgb_mask[use]
     result = Image.fromarray(np.uint8(np.clip(overlay, 0, 255)))
@@ -830,14 +839,15 @@ def render_overlay(image, mask, codes, confidence=None, threshold=0, alpha=0.60)
 
 
 def percentages(mask, codes, valid=None, taxonomy=None):
-    if valid is None:
-        valid = np.ones(mask.shape, dtype=bool)
+    valid = reportable_pixels(mask, codes, valid)
     size = mask.size
     items = []
     for idx, code in enumerate(codes):
+        if int(code) == 130:
+            continue
         count = int(((mask == idx) & valid).sum())
-        if taxonomy == 'hierarchical-landuse-v1':
-            name = {40: 'Agriculture', 80: 'Water', 50: 'Urban', 110: 'Roads', 10: 'Trees', 130: 'Other'}[int(code)]
+        if taxonomy in ('hierarchical-landuse-v1', 'five-land-groups-v1'):
+            name = {40: 'Agriculture', 80: 'Water', 50: 'Urban', 110: 'Roads', 10: 'Trees'}[int(code)]
         else:
             name = OEM_NAMES[int(code)] if taxonomy == 'openearthmap-v1' else ESA[int(code)][0]
         items.append({'land_type': name, 'percentage': round(100 * count / size, 2),

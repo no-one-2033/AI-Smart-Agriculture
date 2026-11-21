@@ -100,7 +100,11 @@ with t1:
             st.caption('Independent acceptance review is pending. Reduced-detail scores use downsampled benchmark images, not this upload.')
         uploader = st.file_uploader('Upload satellite imagery', type=['png', 'jpg', 'jpeg', 'tif', 'tiff', 'bmp'], key='seg_upload')
         alpha = st.slider('Overlay opacity', 0.1, 1.0, 0.58, 0.05)
-        threshold = st.slider('Minimum pixel confidence', 0.0, 0.95, 0.40, 0.05)
+        closed_set = entry.get('taxonomy') == 'five-land-groups-v1'
+        threshold = st.slider('Minimum pixel confidence', 0.0, 0.95, 0.0 if closed_set else 0.40, 0.05,
+                              key='pixel_confidence_' + entry['file'])
+        if closed_set:
+            st.caption('Assigns every pixel to Agriculture, Water, Urban, Roads or Trees. Raise the confidence threshold only if you want low-confidence pixels left unassigned.')
         gsd = st.number_input('Original image ground resolution (metres/pixel; 0 = unknown)',
                               min_value=0.0, max_value=10000.0, value=0.0, step=0.5)
         if uploader is not None:
@@ -124,7 +128,7 @@ with t1:
                         'input_token': hashlib.sha256(uploader.getvalue()).hexdigest()
                     }
                     preview = percentages(mask, meta['class_codes'], confidences >= threshold, meta.get('taxonomy'))
-                    log_event({'kind': 'segmentation', 'model_version': entry['file'], 'width': image.width,
+                    log_event({'kind': 'segmentation', 'reporting_protocol': 'five_requested_groups_v1', 'model_version': entry['file'], 'width': image.width,
                                'height': image.height, 'seconds': elapsed,
                                'mean_confidence': round(float(confidences.mean()), 4),
                                'distribution': {r['land_type']: r['percentage'] for r in preview}})
@@ -136,7 +140,7 @@ with t1:
                     values = percentages(result['mask'], result['meta']['class_codes'], valid, result['meta'].get('taxonomy'))
                     st.subheader('Main land categories')
                     st.dataframe(pd.DataFrame(grouped_cover(values)), hide_index=True, width='stretch')
-                    st.caption('Pixel labels do not distinguish crop subtypes, river versus lake, residential versus industrial, or highway versus other roads. Those subcategories belong to the single-tile classifier. Other land remains separate.')
+                    st.caption('Pixel labels do not distinguish crop subtypes, river versus lake, residential versus industrial, or highway versus other roads. Those subcategories belong to the single-tile classifier. Pixels outside the five requested groups are reported as Uncertain.')
                     if result['meta'].get('taxonomy') == 'hierarchical-landuse-v1':
                         st.caption('Agriculture follows your grouping and includes herbaceous cover as well as crop/garden land. It is not all cultivated acreage.')
                         st.caption('Garden/orchard land can be Agriculture even when it has tree canopy. Unknown image scale and sensor differences can still cause substantial errors.')
@@ -165,6 +169,7 @@ with t1:
                     else:
                         st.dataframe(pd.DataFrame(values), hide_index=True, width='stretch')
                     st.download_button('Download colored overlay', to_png(overlay), 'land_overlay.png', 'image/png')
+                    st.download_button('Download analyzed image', to_png(source), 'analyzed_image.png', 'image/png')
                     st.download_button('Download predicted mask', to_png(color_mask), 'land_mask.png', 'image/png')
                     st.download_button('Download main category percentages', pd.DataFrame(grouped_cover(values)).to_csv(index=False).encode('utf-8-sig'), 'main_categories.csv', 'text/csv')
                     st.download_button('Download detailed land-cover percentages', stat_csv(values), 'land_percentages.csv', 'text/csv')
