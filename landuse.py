@@ -1104,8 +1104,66 @@ def bare_scene_fit(parent_filename,epochs=2,batch=8):
     print('SCENE_TRAINING_COMPLETE',path.name,flush=True)
 
 
+def calibrate_inference_scales(parent_filename,batch=8,coarse_weight=.5):
+    if not np.isfinite(coarse_weight) or not 0<coarse_weight<1:
+        raise ValueError('Coarse-scale weight must be finite and between zero and one')
+    """Select a fixed two-scale policy using validation only, with source guards."""
+    import pipeline as registry_io
+    if batch<1 or parent_filename not in {r['file'] for r in registry_io.read_registry().get('segmentation',[])}:
+        raise ValueError('Use a registered six-category scene-refined parent')
+    torch.set_num_threads(4);device=t.device_name()
+    model,meta=t.build_from_checkpoint(t.MODELS/parent_filename,device)
+    if meta.get('taxonomy')!=BARE_TAXONOMY or not meta.get('scene_revision') or meta.get('inference_scales'):
+        raise ValueError('Scale calibration requires a native six-category scene-refined parent')
+    state=json.loads((ROOT/'manifest.json').read_text());oem=json.loads((im.CACHE/'manifest.json').read_text())
+    scenes=json.loads((SCENE_ROOT/'manifest.json').read_text())
+    if (state['revision'],oem['revision'],scenes['revision'])!=(meta['gid_revision'],meta['dataset_revision'],meta['scene_revision']):
+        raise ValueError('Calibration sources changed')
+    state=dict(state,records=[r for r in state['records'] if r['scene'] in meta['gid_scenes']])
+    state,_=refinement_state(state,meta['training_config']['retention_scene']);parts=im.partitions(oem)
+    validation=[PartialOEM(parts[1],five_groups=True,bare_ground=True),FiveGID([r for r in state['records'] if r['fold']=='val'])]
+    combined=torch.utils.data.ConcatDataset(validation)
+    rng=random.Random(42);indices=rng.sample(range(len(validation[0])),96)+[len(validation[0])+i for i in rng.sample(range(len(validation[1])),96)]
+    stress=ResolutionStress(combined,indices)
+    weak=WeakScenes([r for r in scenes['records'] if r['fold']=='val'])
+    def loader(ds):return torch.utils.data.DataLoader(ds,batch_size=batch,num_workers=0)
+    def measure(m):
+        scores=[t.seg_confusion(m,loader(ds),device,6) for ds in validation]
+        stress_score=t.seg_confusion(m,loader(stress),device,6)
+        scene=weak_scene_accuracy(m,loader(weak),device)
+        return {'oem':scores[0],'gid':scores[1],'stress':stress_score,'scene_dominant_accuracy':scene,
+                'selection_score':.35*scores[0]['mean_iou']+.35*scores[1]['mean_iou']+.2*stress_score['mean_iou']+.1*scene}
+    baseline=measure(model);print('SCALE_BASELINE',json.dumps(baseline),flush=True)
+    candidate=t.MultiScaleSegmenter(model,(1.0,.5),(1-coarse_weight,coarse_weight)).to(device).eval();measured=measure(candidate)
+    retained=all(measured[k]['mean_iou']>=baseline[k]['mean_iou']-.02 for k in ['oem','gid']) and all(
+       measured['oem']['per_class_iou'][i]>=baseline['oem']['per_class_iou'][i]-.03 for i in [4,5]) and measured['scene_dominant_accuracy']>=baseline['scene_dominant_accuracy']-.02
+    passed=bool(retained and measured['selection_score']>baseline['selection_score']+1e-4)
+    report={'parent':parent_filename,'baseline_validation':baseline,'candidate_validation':measured,'selected':passed,
+            'inference_scales':[1.0,.5],'inference_scale_weights':[1-coarse_weight,coarse_weight],'validation_stress_indices':indices,'training_performed':False,
+            'scope':'Fixed probability-mean policy selected on existing validation only. User/European/desert challenge captures were not selection data. Comparisons remain development diagnostics.'}
+    if passed:
+        test=torch.utils.data.ConcatDataset([PartialOEM(parts[2],five_groups=True,bare_ground=True),FiveGID([r for r in state['records'] if r['fold']=='test'])])
+        heldout=t.seg_confusion(candidate,loader(test),device,6)
+        degraded=t.seg_confusion(candidate,loader(ResolutionStress(test)),device,6)
+        updated=dict(meta,updated_from=parent_filename,inference_scales=[1.0,.5],inference_scale_weights=[1-coarse_weight,coarse_weight],inference_policy='two-scale-probability-mean-v1')
+        path=t.record_checkpoint('segmentation',candidate,updated,measured['selection_score'],deploy=False)
+        registry=registry_io.read_registry();entry=next(r for r in registry['segmentation'] if r['file']==path.name)
+        entry.update(taxonomy=BARE_TAXONOMY,display_name='Six-category land map (experimental)',quality_status='experimental',comparison_miou=heldout['mean_iou'],resolution_stress_miou=degraded['mean_iou'],metric='validation_selection_score')
+        registry_io.write_registry(registry)
+        report.update(checkpoint=path.name,meta=updated,heldout=heldout,heldout_stress=degraded)
+    target=t.RESULTS/'inference_scales_report.json';target.write_text(json.dumps(report,indent=2))
+    mlflow=t.configure_tracking('segmentation')
+    with mlflow.start_run(run_name='two_scale_inference_validation'):
+        mlflow.set_tag('role','inference_calibration_no_training')
+        mlflow.log_params({'parent':parent_filename,'scales':'1.0,0.5','coarse_weight':coarse_weight,'selected':passed})
+        mlflow.log_metrics({'baseline_validation_selection':baseline['selection_score'],'candidate_validation_selection':measured['selection_score']})
+        mlflow.log_artifact(str(target),'evaluation')
+    print('SCALE_CALIBRATION_COMPLETE',json.dumps({'selected':passed,'checkpoint':report.get('checkpoint')}),flush=True)
+    return report
+
+
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(); parser.add_argument('action', choices=['prepare', 'fine-masks', 'train', 'calibrate', 'robust', 'five', 'five-evaluate', 'bare', 'bare-evaluate', 'bare-scenes-prepare', 'bare-scenes'])
+    parser = argparse.ArgumentParser(); parser.add_argument('action', choices=['prepare', 'fine-masks', 'train', 'calibrate', 'robust', 'five', 'five-evaluate', 'bare', 'bare-evaluate', 'bare-scenes-prepare', 'bare-scenes', 'scale-calibrate'])
     parser.add_argument('--epochs', type=int, default=8); parser.add_argument('--batch', type=int, default=8)
     parser.add_argument('--patience', type=int, default=3)
     parser.add_argument('--train-per-worker', type=int, default=2)
@@ -1113,8 +1171,11 @@ if __name__ == '__main__':
     parser.add_argument('--refine', action='store_true', help='Continue the selected land-use model at native 512-pixel resolution')
     parser.add_argument('--parent', help='Registered checkpoint filename to refine without changing the active dashboard model')
     parser.add_argument('--calibration-images', type=int, default=384)
+    parser.add_argument('--coarse-weight',type=float,default=.5)
     args = parser.parse_args()
-    if args.action == 'bare-scenes-prepare':
+    if args.action == 'scale-calibrate':
+        calibrate_inference_scales(args.parent,args.batch,args.coarse_weight)
+    elif args.action == 'bare-scenes-prepare':
         prepare_bare_scenes()
     elif args.action == 'bare-scenes':
         if args.resume:

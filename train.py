@@ -133,7 +133,8 @@ def record_checkpoint(kind, model, meta, score, deploy=True):
     MODELS.mkdir(exist_ok=True)
     name = f'{kind}_{stamp()}.pt'
     target = MODELS / name
-    torch.save({'model': {k: v.detach().cpu() for k, v in model.state_dict().items()}, 'meta': meta}, target)
+    stored_model = model.base if isinstance(model, MultiScaleSegmenter) else model
+    torch.save({'model': {k: v.detach().cpu() for k, v in stored_model.state_dict().items()}, 'meta': meta}, target)
     reg_path = MODELS / 'registry.json'
     registry = json.loads(reg_path.read_text(encoding='utf-8')) if reg_path.exists() else {}
     registry.setdefault(kind, []).append({
@@ -226,6 +227,33 @@ class ResNet18UNet(nn.Module):
         y = self.up2(y, s1)
         y = self.up1(y, s0)
         return self.head(F.interpolate(y, size=x.shape[-2:], mode='bilinear', align_corners=False))
+
+
+class MultiScaleSegmenter(nn.Module):
+    """Average probabilities at validated scales; keep training and weights unchanged."""
+    def __init__(self, base, scales=(1.0,.5), weights=None):
+        super().__init__()
+        if not 1 <= len(scales) <= 3 or scales[0] != 1 or any(not math.isfinite(s) or not 0 < s <= 1 for s in scales):
+            raise ValueError('Require native scale first and up to three finite scales in (0,1]')
+        self.base=base;self.scales=tuple(scales)
+        weights=tuple(weights) if weights is not None else (1.,)*len(scales)
+        if len(weights)!=len(scales) or any(not math.isfinite(w) or w<0 for w in weights) or sum(weights)<=0:
+            raise ValueError('Require finite nonnegative scale weights with positive total')
+        self.weights=tuple(w/sum(weights) for w in weights)
+        self.inference_tile=getattr(base,'inference_tile',512)
+        self.freeze_batch_norm=getattr(base,'freeze_batch_norm',False)
+    @property
+    def head(self):return self.base.head
+    def forward(self,x):
+        if self.training:return self.base(x)
+        probabilities=[]
+        for scale in self.scales:
+            size=tuple(max(32,round(side*scale)) for side in x.shape[-2:])
+            view=x if scale==1 else F.interpolate(x,size=size,mode='bilinear',align_corners=False,antialias=True)
+            prob=self.base(view).float().softmax(1)
+            if prob.shape[-2:]!=x.shape[-2:]:prob=F.interpolate(prob,size=x.shape[-2:],mode='bilinear',align_corners=False)
+            probabilities.append(prob)
+        return sum(p*w for p,w in zip(probabilities,self.weights)).clamp_min(1e-7).log()
 
 
 class ClassificationData(Dataset):
@@ -750,6 +778,8 @@ def build_from_checkpoint(path, device='cpu'):
         evaluated_size = 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1', 'five-land-groups-v1', 'six-land-groups-v1') else SIZE
         model.inference_tile = int(meta.get('inference_tile', evaluated_size))
         model.freeze_batch_norm = bool(meta.get('freeze_batch_norm', False))
+        if len(meta.get('inference_scales',[1.0])) > 1:
+            model=MultiScaleSegmenter(model,meta['inference_scales'],meta.get('inference_scale_weights'))
     model.to(device).eval()
     return model, meta
 

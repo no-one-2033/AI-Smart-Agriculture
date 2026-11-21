@@ -13,6 +13,57 @@ import landuse
 
 
 class ImprovementTests(unittest.TestCase):
+    def test_multiscale_averages_probabilities_and_preserves_training(self):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__();self.head=nn.Sequential(nn.Conv2d(3,2,1));self.seen=[]
+            def forward(self,x):
+                self.seen.append(x.shape[-1])
+                values=[4.,0.] if x.shape[-1]==64 else [0.,2.]
+                return torch.tensor(values).view(1,2,1,1).expand(len(x),2,*x.shape[-2:])
+        base=Model();model=t.MultiScaleSegmenter(base).eval();x=torch.zeros(1,3,64,64)
+        prediction=model(x).exp()
+        expected=(torch.tensor([4.,0.]).softmax(0)+torch.tensor([0.,2.]).softmax(0))/2
+        torch.testing.assert_close(prediction[0,:,0,0],expected)
+        self.assertEqual(base.seen,[64,32])
+        base.seen.clear();model.train();raw=model(x)
+        self.assertEqual(base.seen,[64]);self.assertEqual(float(raw[0,0,0,0]),4.)
+
+    def test_multiscale_rejects_invalid_or_unbounded_scales(self):
+        for scales in [(.5,1.),(1.,0.),(1.,float('nan')),(1.,2.)]:
+            with self.assertRaises(ValueError):t.MultiScaleSegmenter(nn.Identity(),scales)
+        for weights in [(0.,0.),(-1.,2.),(1.,float('nan')),(1.,)]:
+            with self.assertRaises(ValueError):t.MultiScaleSegmenter(nn.Identity(),weights=weights)
+
+    def test_multiscale_weighted_probability_mixture(self):
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__();self.head=nn.Sequential(nn.Conv2d(3,2,1))
+            def forward(self,x):
+                values=[4.,0.] if x.shape[-1]==64 else [0.,2.]
+                return torch.tensor(values).view(1,2,1,1).expand(len(x),2,*x.shape[-2:])
+        model=t.MultiScaleSegmenter(Model(),weights=(.8,.2)).eval()
+        actual=model(torch.zeros(1,3,64,64)).exp()[0,:,0,0]
+        expected=.8*torch.tensor([4.,0.]).softmax(0)+.2*torch.tensor([0.,2.]).softmax(0)
+        torch.testing.assert_close(actual,expected)
+
+    def test_multiscale_checkpoint_keeps_loadable_base_weights(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);base=t.ResNet18UNet(6);base.inference_tile=512
+            model=t.MultiScaleSegmenter(base).eval()
+            meta={'task':'segmentation','class_codes':landuse.BARE_CODES,'class_names':landuse.BARE_NAMES,
+                  'taxonomy':landuse.BARE_TAXONOMY,'inference_scales':[1.,.5],'inference_tile':512}
+            with patch.object(t,'MODELS',root):
+                path=t.record_checkpoint('segmentation',model,meta,.5,deploy=False)
+                state=torch.load(path,map_location='cpu',weights_only=True)
+                self.assertFalse(any(k.startswith('base.') for k in state['model']))
+                loaded,_=t.build_from_checkpoint(path,'cpu')
+                self.assertIsInstance(loaded,t.MultiScaleSegmenter)
+                self.assertEqual(loaded.head[-1].out_channels,6)
+                self.assertEqual(loaded.scales,(1.,.5))
+                torch.testing.assert_close(loaded.base.head[-1].weight,base.head[-1].weight)
+
     def test_weak_scene_label_is_pooled_supervision_not_a_pixel_mask(self):
         scores=torch.zeros(1,6,8,8,requires_grad=True)
         target=torch.full((1,8,8),245,dtype=torch.long)
