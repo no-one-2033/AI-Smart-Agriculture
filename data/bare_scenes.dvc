@@ -1,0 +1,6 @@
+outs:
+- md5: e52c953bcd842d10010af59c9305474f.dir
+  size: 15705124
+  nfiles: 721
+  hash: md5
+  path: bare_scenes

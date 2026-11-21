@@ -1,3 +1,44 @@
+# Bare ground category and German-scene investigation
+
+The mixed-land model now has six learned parent outputs: Agriculture, Water, Urban, Roads, Trees and Bare ground. Bare ground's catalog contains Desert and Exposed soil / sand / rock. The available dense labels support the parent only; neither the map nor the EuroSAT ten-class classifier separately predicts those two subcategories. Other is not an output. Every pixel is assigned by default, with optional confidence rejection.
+
+Selected local experimental checkpoint: `segmentation_20261121_194455_240448.pt`. Inference policy: Native and half-resolution probabilities blended with weights [0.8, 0.2].
+
+## Work actually run
+
+- Two dense CUDA epochs on 8,644 cached training tiles. Selected epoch: 2.
+- Two bounded refinement epochs on 1,536 original dense replay tiles plus 600 labeled RESISC45 scenes; selected refinement epoch: 1. Scene labels supervise pooled class presence, not fabricated pixel masks. 120 source validation scenes were excluded from training.
+- Refinement guards retained Trees and Bare ground validation IoU and limited source mean-IoU regressions. The second refinement epoch failed the checks and was not selected.
+- Native/coarser inference blends were tested on original source validation, a 192-image detail-stress subset, and scene-label validation. This calibration performed no training. The 50:50 blend was rejected. Final calibration selected: True.
+- 66 unit/integration checks passed, including bare-ground label conversion, replay isolation, weak-label loss, and load/save compatibility for scale-aware inference. Final CI and backup checks are reported separately.
+- Fifteen external challenge captures are protected against exact re-import for training. The old frozen diagnostic reference manifest was not rewritten. Near-duplicate/geographic independence remains unverified.
+
+## Germany: an outlier with a repeatable scale failure
+
+The original five-category model reported 19.66% Water over visible fields. The older OEM eight-class model, which already had Bare land, also reported 16.14% Water. Missing Bare ground therefore does not explain this case by itself.
+
+On the same five-category model, halving input resolution changed Water from 19.66% to 0% and Agriculture from 46.76% to 85.69%. Smoothing fine detail while restoring the original image dimensions and tile layout reduced Water to 3.38%. Brightening alone did not resolve it. Four adjacent views had much smaller Water shares, roughly 1.0–5.2%; they are correlated diagnostics, not four independent accuracy tests. These results indicate sensitivity to texture/detail and scale, not proof of a specific architectural defect or a random runtime glitch.
+
+Final selected model on the unchanged German capture: Agriculture 62.02%, Water 16.06%, Urban 4.64%, Trees 13.80%, Bare ground 1.87%. This is a prediction distribution, not measured reference accuracy. The scene is still a regression challenge; do not dismiss the error as solved unless the distribution and overlay support that conclusion.
+
+## Important remaining limitation
+
+The separate rocky desert capture is visibly bare terrain, but the selected model assigns only 32.17% to Bare ground and 64.60% to Agriculture. The new category is implemented and trained, but this desert/rock appearance is still not recognized reliably. Scene classification performance does not establish pixel segmentation accuracy on it. No positive-only example is substituted to hide this failure.
+
+The earlier forest challenge retains 98.95% Trees assignments in its forest interior. This is predicted coverage, not measured accuracy.
+
+## Source-reference comparison
+
+The 979-tile comparison uses `six-land-groups-v1`, with true source bare-ground references and ignored GID shrub residuals. It cannot be directly compared with historical five-class scores that ignored bare references. Its mean IoU is 0.6374; source-reference Bare ground IoU is 0.3355. These datasets have been used repeatedly in development and are not a new independent acceptance test.
+
+The ten European captures were re-run descriptively. Their original five-category visual estimates remain unchanged; no six-category accuracy figure was invented. Exact predictions, source public bare examples and the German controls are saved alongside this report.
+
+Training sources: OpenEarthMap, GID-15 and the pinned [timm/RESISC45 dataset](https://huggingface.co/datasets/timm/resisc45). Scene labels and source splits are recorded; original geography is not available for independence verification. External captures use Esri World Imagery and remain evaluation-only.
+
+---
+
+# Historical evidence
+
 # Forest recognition correction
 
 The earlier six-output adaptation ignored or weakly supervised OEM tree-canopy pixels. On the supplied full-resolution forest image, it assigned virtually none of the selected forest interior to Trees. This was a model regression, not a category-name problem.
