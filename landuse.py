@@ -377,11 +377,13 @@ class PartialLandUseLoss(nn.Module):
 
 class NativeLandUse(torch.utils.data.Dataset):
     """Train at the same 512-pixel context used by validation and deployment."""
-    def __init__(self, gid, oem, training=True, low_resolution=False, five_groups=False, bare_ground=False):
+    def __init__(self, gid, oem, training=True, low_resolution=False, five_groups=False, bare_ground=False, color_jitter=None, rotation_degrees=0):
         self.training = training
         self.low_resolution = low_resolution
         self.five_groups = five_groups
         self.bare_ground = bare_ground
+        self.color_jitter=color_jitter or (.08,.08,.05,.005)
+        self.rotation_degrees=rotation_degrees
         self.rows = [dict(row, source='gid') for row in gid if row['fold'] == 'train']
         self.rows += [dict(row, source='oem') for row in im.partitions(oem)[0]]
         if not self.rows:
@@ -432,7 +434,11 @@ class NativeLandUse(torch.utils.data.Dataset):
             turns = random.randint(0, 3)
             if turns:
                 image, mask = image.rotate(90 * turns), mask.rotate(90 * turns)
-            image = transforms.ColorJitter(.08, .08, .05, .005)(image)
+            if self.rotation_degrees:
+                angle=random.uniform(-self.rotation_degrees,self.rotation_degrees)
+                image=TF.rotate(image,angle,interpolation=TF.InterpolationMode.BILINEAR,fill=tuple(round(255*c) for c in t.MEAN))
+                mask=TF.rotate(mask,angle,interpolation=TF.InterpolationMode.NEAREST,fill=255)
+            image = transforms.ColorJitter(*self.color_jitter)(image)
         return TF.normalize(TF.to_tensor(image), t.MEAN, t.STD), torch.from_numpy(np.asarray(mask, dtype='int64').copy())
 
 
@@ -990,8 +996,9 @@ class WeakScenes(torch.utils.data.Dataset):
 
 
 class SceneAndPixelLoss(nn.Module):
-    def __init__(self):
-        super().__init__();self.dense=im.BalancedLoss(torch.ones(6))
+    def __init__(self,dense_weights=None,scene_weight=.35):
+        super().__init__();self.dense=im.BalancedLoss(torch.ones(6) if dense_weights is None else torch.tensor(dense_weights,dtype=torch.float32))
+        self.scene_weight=scene_weight
     def forward(self,scores,target):
         hard=target<6
         loss=self.dense(scores,torch.where(hard,target,255)) if hard.any() else scores.sum()*0
@@ -999,7 +1006,7 @@ class SceneAndPixelLoss(nn.Module):
         if weak.any():
             pooled=scores[weak].float().softmax(1).mean((2,3))
             # A scene label supervises pooled class presence, not every pixel.
-            loss=loss+.35*(-pooled.gather(1,group[weak,None]).clamp_min(1e-7).log()).mean()
+            loss=loss+self.scene_weight*(-pooled.gather(1,group[weak,None]).clamp_min(1e-7).log()).mean()
         return loss
 
 
@@ -1027,9 +1034,76 @@ def weak_scene_replay(meta,count):
     return WeakScenes([rows[i] for i in selected],True),validation
 
 
-def bare_scene_fit(parent_filename,epochs=2,batch=8):
+def select_water_replay(rows,per_group=512,general=512,seed=42):
+    """Select real water positives and cultivated-field negatives from training only."""
+    if any(r.get('fold') in ('val','test') for r in rows):raise ValueError('Evaluation rows cannot enter water replay')
+    rng=random.Random(seed);chosen=[];counts={}
+    for source in ['oem','gid']:
+        wi,ci=(6,7) if source=='oem' else (1,0)
+        water=[i for i,r in enumerate(rows) if r['source']==source and r['counts'][wi]>=.1*512*512]
+        crops=[i for i,r in enumerate(rows) if r['source']==source and r['counts'][wi]<=.01*512*512 and r['counts'][ci]>=.6*512*512]
+        for role,pool in [('water',water),('crop_negative',crops)]:
+            picked=rng.sample(pool,min(per_group,len(pool)));chosen+=picked;counts[source+'_'+role]=len(picked)
+    remaining=[i for i in range(len(rows)) if i not in set(chosen)]
+    extra=rng.sample(remaining,min(general,len(remaining)));chosen+=extra;counts['general_replay']=len(extra)
+    if not counts.get('oem_water') or not counts.get('gid_water'):raise ValueError('Water supervision missing from a source')
+    return chosen,counts
+
+
+def water_statistics(metrics):
+    cm=np.asarray(metrics['confusion'],dtype='float64');tp=cm[1,1]
+    precision=float(tp/max(1,cm[:,1].sum()));recall=float(tp/max(1,cm[1].sum()))
+    supported=cm.sum(1)>0
+    return {'precision':precision,'recall':recall,'f1':2*precision*recall/max(1e-12,precision+recall),
+       'crop_as_water_rate':float(cm[0,1]/max(1,cm[0].sum())),
+       'supported_mean_iou':float(np.mean([v for i,v in enumerate(metrics['per_class_iou']) if supported[i] and v is not None]))}
+
+
+def select_surface_replay(rows):
+    chosen,counts=select_water_replay(rows,per_group=256,general=256)
+    bare=[i for i,r in enumerate(rows) if r['source']=='oem' and r['counts'][1]>=.1*512*512]
+    if not bare:raise ValueError('No dense bare-ground supervision')
+    # Three draws per original bare tile; augmentation is resampled, labels stay original.
+    chosen=[i for i in chosen if i not in set(bare)]+bare*3
+    counts.update(bare_unique=len(bare),bare_draws=3*len(bare),unique_images=len(set(chosen)))
+    return chosen,counts
+
+
+def surface_retained_and_improved(baseline,candidate):
+    before=baseline['water'];after=candidate['water']
+    if any(after[k]<before[k]-.01 for k in ['recall','precision','f1']):return False
+    if after['crop_as_water_rate']>before['crop_as_water_rate']+.005:return False
+    if candidate['scene_dominant_accuracy']<baseline['scene_dominant_accuracy']-.025:return False
+    for source in ['oem','gid']:
+        b=baseline[source];a=candidate[source]
+        if water_statistics(a)['supported_mean_iou']<water_statistics(b)['supported_mean_iou']-.01:return False
+        for i in range(6):
+            if b['per_class_iou'][i] is not None and (a['per_class_iou'][i] or 0)<b['per_class_iou'][i]-.02:return False
+    b=np.asarray(baseline['oem']['confusion']);a=np.asarray(candidate['oem']['confusion'])
+    for actual,predicted in [(0,5),(5,0)]:
+        if a[actual,predicted]/max(1,a[actual].sum())>b[actual,predicted]/max(1,b[actual].sum())+.005:return False
+    return candidate['oem']['per_class_iou'][5]>=baseline['oem']['per_class_iou'][5]+.01
+
+
+def water_retained_and_improved(baseline,candidate):
+    before=baseline['water'];after=candidate['water']
+    if after['recall']<before['recall']+.02 or after['precision']<before['precision']-.015 or after['f1']<before['f1']+.01:
+        return False
+    if after['crop_as_water_rate']>before['crop_as_water_rate']+.005:return False
+    if candidate['scene_dominant_accuracy']<baseline['scene_dominant_accuracy']-.025:return False
+    for source in ['oem','gid']:
+        b=baseline[source];a=candidate[source]
+        if water_statistics(a)['supported_mean_iou']<water_statistics(b)['supported_mean_iou']-.015:return False
+        for i in [0,2,3,4,5]:
+            if b['per_class_iou'][i] is not None and (a['per_class_iou'][i] or 0)<b['per_class_iou'][i]-.02:return False
+    return True
+
+
+def bare_scene_fit(parent_filename,epochs=2,batch=8,focus_water=False,focus_surface=False):
     """Bounded weak-scene refinement with original dense-label replay."""
     import pipeline as registry_io
+    focus_water=focus_water or focus_surface
+    prefix="surface_refine" if focus_surface else "water_refine" if focus_water else "bare_scene"
     if epochs<1 or batch<1 or parent_filename not in {r['file'] for r in registry_io.read_registry().get('segmentation',[])}:
         raise ValueError('Use a registered six-heading parent and positive epochs/batch')
     t.seed_all();torch.set_num_threads(4);device=t.device_name()
@@ -1041,14 +1115,20 @@ def bare_scene_fit(parent_filename,epochs=2,batch=8):
     if not set(meta['gid_scenes'])<=set(state['scenes']):raise ValueError('A parent training scene is missing')
     state=dict(state,records=[r for r in state['records'] if r['scene'] in meta['gid_scenes']])
     state,retention=refinement_state(state,meta['training_config']['retention_scene'])
-    native=NativeLandUse(state['records'],oem,low_resolution=True,five_groups=True,bare_ground=True)
+    native=NativeLandUse(state['records'],oem,low_resolution=True,five_groups=True,bare_ground=True, color_jitter=(.18,.18,.18,.03) if focus_water else None, rotation_degrees=30 if focus_water else 0)
     rng=random.Random(42)
     # Replay equally from the two dense sources; never sample evaluation folds.
     chosen=[]
     for source in ['oem','gid']:
         pool=[i for i,r in enumerate(native.rows) if r['source']==source]
         chosen+=rng.sample(pool,min(768,len(pool)))
-    weak_train=WeakScenes([r for r in scenes['records'] if r['fold']=='train'],True)
+    replay_counts={}
+    if focus_water:
+        chosen,replay_counts=select_water_replay(native.rows)
+        if focus_surface:chosen,replay_counts=select_surface_replay(native.rows)
+        weak_train,_=weak_scene_replay(meta,160)
+    else:
+        weak_train=WeakScenes([r for r in scenes['records'] if r['fold']=='train'],True)
     weak_val=WeakScenes([r for r in scenes['records'] if r['fold']=='val'])
     training=torch.utils.data.ConcatDataset([torch.utils.data.Subset(native,chosen),weak_train])
     parts=im.partitions(oem)
@@ -1058,50 +1138,65 @@ def bare_scene_fit(parent_filename,epochs=2,batch=8):
     def measure():
         scores=[t.seg_confusion(model,l,device,6) for l in val_loaders]
         accuracy=weak_scene_accuracy(model,weak_loader,device)
-        return {'oem':scores[0],'gid':scores[1],'scene_dominant_accuracy':accuracy,
+        result={'oem':scores[0],'gid':scores[1],'scene_dominant_accuracy':accuracy,
                 'selection_score':.45*scores[0]['mean_iou']+.45*scores[1]['mean_iou']+.1*accuracy}
+        if focus_water:
+            values=[water_statistics(score) for score in scores]
+            result['water']={key:sum(v[key] for v in values)/2 for key in values[0]}
+            result['selection_score']=.7*result['water']['supported_mean_iou']+.2*result['water']['f1']+.1*accuracy
+            if focus_surface:result['selection_score']=.5*result['water']['supported_mean_iou']+.2*scores[0]['per_class_iou'][5]+.2*result['water']['f1']+.1*accuracy
+        return result
     baseline=measure();best=baseline;best_epoch=0
     best_state={k:v.detach().cpu().clone() for k,v in model.state_dict().items()}
     model.freeze_batch_norm=True
-    criterion=SceneAndPixelLoss().to(device);optimizer=torch.optim.AdamW(model.parameters(),lr=1e-5,weight_decay=1e-4)
+    weights=[1.,1.6,1.,1.,1.,1.5] if focus_surface else [1.,1.6,1.,1.,1.,1.] if focus_water else None
+    criterion=SceneAndPixelLoss(weights, .15 if focus_water else .35).to(device);optimizer=torch.optim.AdamW(model.parameters(),lr=1e-5,weight_decay=1e-4)
     scaler=t.new_scaler(device.type=='cuda');history=[]
-    print('SCENE_BASELINE',json.dumps(baseline),'training',len(training),flush=True)
+    print(prefix.upper()+'_BASELINE',json.dumps(baseline),'training',len(training),flush=True)
     for epoch in range(epochs):
         loss=t.train_epoch(model,loader(training,True),optimizer,device,scaler,criterion,seg=True)
         score=measure()
         retained=all(score['oem']['per_class_iou'][i]>=baseline['oem']['per_class_iou'][i]-.03 for i in [4,5]) and all(
             score[source]['mean_iou']>=baseline[source]['mean_iou']-.02 for source in ['oem','gid'])
+        if focus_water:retained=water_retained_and_improved(baseline,score)
+        if focus_surface:retained=surface_retained_and_improved(baseline,score)
         if not np.isfinite(loss):raise ValueError('Nonfinite scene refinement')
         if retained and score['selection_score']>best['selection_score']+1e-4:
             best=score;best_epoch=epoch+1;best_state={k:v.detach().cpu().clone() for k,v in model.state_dict().items()}
         history.append({'epoch':epoch+1,'loss':loss,'selection_score':score['selection_score'],
-                        'scene_dominant_accuracy':score['scene_dominant_accuracy'],'tree_and_bare_retained':retained})
-        t.save_rows(t.RESULTS/'bare_scene_history.csv',history)
+                        'scene_dominant_accuracy':score['scene_dominant_accuracy'],'tree_and_bare_retained':retained,'water':score.get('water')})
+        t.save_rows(t.RESULTS/(prefix+'_history.csv'),history)
         torch.save({'model':model.state_dict(),'best_model':best_state,'epoch':epoch+1,'parent':parent_filename,
-                    'scene_revision':scenes['revision'],'history':history,'best_epoch':best_epoch},t.MODELS/'bare_scene_resume.pt')
-        print('SCENE_EPOCH',json.dumps(history[-1]),flush=True)
+                    'scene_revision':scenes['revision'],'history':history,'best_epoch':best_epoch},t.MODELS/(prefix+'_snapshot.pt'))
+        print(prefix.upper()+'_EPOCH',json.dumps(history[-1]),flush=True)
     model.load_state_dict(best_state)
     testing=torch.utils.data.ConcatDataset([PartialOEM(parts[2],five_groups=True,bare_ground=True),FiveGID([r for r in state['records'] if r['fold']=='test'])])
     test=t.seg_confusion(model,loader(testing),device,6)
     stress=t.seg_confusion(model,loader(ResolutionStress(testing)),device,6)
     updated=dict(meta,updated_from=parent_filename,scene_revision=scenes['revision'])
     updated['training_config']={**meta['training_config'],'epochs_completed':len(history),'selected_epoch':best_epoch,
-       'stage':'weak scene refinement','dense_replay_samples':len(chosen),'weak_scene_train_samples':len(weak_train),
-       'weak_scene_validation_samples':len(weak_val),'supervision':'pooled scene class loss 0.35; original dense masks unchanged',
+       'stage':'water contrast refinement' if focus_water else 'weak scene refinement','dense_replay_samples':len(chosen),'weak_scene_train_samples':len(weak_train),
+       'weak_scene_validation_samples':len(weak_val),'supervision':'real water masks and crop negatives; water CE weight 1.6; weak replay weight 0.15' if focus_water else 'pooled scene class loss 0.35; original dense masks unchanged',
        'selection_rule':'0.45 OEM + 0.45 GID validation IoU + 0.10 scene dominant accuracy; tree/bare OEM IoU drop <=0.03 and source mean drops <=0.02'}
+    updated['training_config']['replay_strata']=str(replay_counts)
+    if focus_water:updated['training_config']['selection_rule']='Water recall +0.02, F1 +0.01; precision drop <=0.015; crop false-water increase <=0.005; other-class and scene retention'
+    if focus_surface:
+        updated['training_config'].update(stage='bare-crop-water contrast refinement',
+            supervision='Original dense masks; water CE 1.6, bare CE 1.5; bare tiles drawn three times with fresh augmentation; weak replay 0.15',
+            selection_rule='OEM bare IoU +0.01; bare/crop confusion increase <=0.005 each way; water precision/recall/F1 drop <=0.01; source/class/scene retention')
     path=t.record_checkpoint('segmentation',model,updated,best['selection_score'],deploy=False)
     result={'checkpoint':path.name,'parent':parent_filename,'meta':updated,'baseline_validation':baseline,'best_validation':best,
             'heldout':test,'heldout_stress':stress,'history':history,'scene_split_sizes':[len(weak_train),len(weak_val)],
             'limitations':'Scene labels are not pixel references. Source scene split has unverified geographic independence. Challenge captures remain excluded.'}
-    report=t.RESULTS/'bare_scene_report.json';report.write_text(json.dumps(result,indent=2))
+    report=t.RESULTS/(prefix+'_report.json');report.write_text(json.dumps(result,indent=2))
     registry=registry_io.read_registry();entry=registry['segmentation'][-1]
     entry.update(taxonomy=BARE_TAXONOMY,display_name='Six-category land map (experimental)',quality_status='experimental',comparison_miou=test['mean_iou'],resolution_stress_miou=stress['mean_iou'])
     registry_io.write_registry(registry)
     mlflow=t.configure_tracking('segmentation')
-    with mlflow.start_run(run_name='bare_ground_weak_scene_refinement'):
+    with mlflow.start_run(run_name='surface_contrast_refinement' if focus_surface else 'water_contrast_refinement' if focus_water else 'bare_ground_weak_scene_refinement'):
         mlflow.log_params(updated['training_config']);mlflow.log_metrics({'comparison_miou':test['mean_iou'],'stress_miou':stress['mean_iou'],'scene_validation_accuracy':best['scene_dominant_accuracy']})
         mlflow.log_artifact(str(path),'model');mlflow.log_artifact(str(report),'evaluation')
-    print('SCENE_TRAINING_COMPLETE',path.name,flush=True)
+    print(prefix.upper()+'_TRAINING_COMPLETE',path.name,flush=True)
 
 
 def calibrate_inference_scales(parent_filename,batch=8,coarse_weight=.5):
@@ -1163,7 +1258,7 @@ def calibrate_inference_scales(parent_filename,batch=8,coarse_weight=.5):
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(); parser.add_argument('action', choices=['prepare', 'fine-masks', 'train', 'calibrate', 'robust', 'five', 'five-evaluate', 'bare', 'bare-evaluate', 'bare-scenes-prepare', 'bare-scenes', 'scale-calibrate'])
+    parser = argparse.ArgumentParser(); parser.add_argument('action', choices=['prepare', 'fine-masks', 'train', 'calibrate', 'robust', 'five', 'five-evaluate', 'bare', 'bare-evaluate', 'bare-scenes-prepare', 'bare-scenes', 'scale-calibrate', 'water-refine', 'surface-refine'])
     parser.add_argument('--epochs', type=int, default=8); parser.add_argument('--batch', type=int, default=8)
     parser.add_argument('--patience', type=int, default=3)
     parser.add_argument('--train-per-worker', type=int, default=2)
@@ -1173,7 +1268,10 @@ if __name__ == '__main__':
     parser.add_argument('--calibration-images', type=int, default=384)
     parser.add_argument('--coarse-weight',type=float,default=.5)
     args = parser.parse_args()
-    if args.action == 'scale-calibrate':
+    if args.action in ('water-refine','surface-refine'):
+        if args.resume:parser.error('Continue from a registered candidate with --parent')
+        bare_scene_fit(args.parent,args.epochs,args.batch,focus_water=True,focus_surface=args.action=='surface-refine')
+    elif args.action == 'scale-calibrate':
         calibrate_inference_scales(args.parent,args.batch,args.coarse_weight)
     elif args.action == 'bare-scenes-prepare':
         prepare_bare_scenes()

@@ -79,7 +79,8 @@ def grouped_cover(rows):
     for row in rows:
         groups[mapping.get(row['land_type'], 'Uncertain')] += row['pixels']
     total = sum(groups.values())
-    return [{'category': key, 'pixels': value, 'percentage': round(100 * value / max(total, 1), 2)}
+    return [{'category': key, 'pixels': value, 'percentage': round(100 * value / max(total, 1), 2),
+             'available_subcategories': ', '.join(SEGMENTATION_HIERARCHY.get(key, []))}
             for key, value in groups.items() if key != 'Uncertain' or value > 0]
 
 

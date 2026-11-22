@@ -143,7 +143,7 @@ with t1:
                     values = percentages(result['mask'], result['meta']['class_codes'], valid, result['meta'].get('taxonomy'))
                     st.subheader('Main land categories')
                     st.dataframe(pd.DataFrame(grouped_cover(values)), hide_index=True, width='stretch')
-                    st.caption('Pixel labels do not distinguish crop subtypes, river versus lake, residential versus industrial, or highway versus other roads. Those subcategories belong to the single-tile classifier.')
+                    st.caption('Available subcategories lists the types within each category, not predicted subtypes. Percentages apply to the main category only. Use Single-tile classification for subtype predictions on an image showing one main land type.')
                     if result['meta'].get('taxonomy') == 'six-land-groups-v1':
                         st.caption('Bare ground covers exposed soil, sand and rock, including desert surfaces. The model reports the parent category; it does not separate Desert from exposed soil/sand/rock.')
                     if result['meta'].get('taxonomy') in ('hierarchical-landuse-v1', 'five-land-groups-v1', 'six-land-groups-v1'):
@@ -222,7 +222,11 @@ with t2:
                         st.metric('Category score', f"{main['probability']*100:.1f}%")
                         st.metric('Most likely subcategory within it', subtype['class'])
                         st.dataframe(pd.DataFrame(groups), hide_index=True, width='stretch')
-                        st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
+                        subtype_rows = [{'category': parent, 'subcategory': row['class'],
+                                         'probability': row['probability']}
+                                        for row in rows for parent, children in HIERARCHY.items()
+                                        if row['class'] in children]
+                        st.dataframe(pd.DataFrame(subtype_rows), width='stretch', hide_index=True)
             except Exception as exc:
                 st.error(f'Unable to classify tile: {exc}')
 

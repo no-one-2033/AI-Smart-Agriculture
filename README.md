@@ -179,6 +179,16 @@ The pinned `data/gid_landuse/refinement_split.json` keeps the forest retention s
 
 Native refinement now uses conservative partial supervision for ambiguous OpenEarthMap cover. Canopy pixels allow Agriculture, Urban, Trees or Other; rangeland pixels allow Agriculture or Other. A 0.25-weight set loss penalizes incompatible predictions without inventing a single functional-use reference. Unknown reference pixels remain excluded from evaluation. This changes training only; the reporting classes and the frozen reference masks remain unchanged. Resume checkpoints record this loss protocol and reject an incompatible older refinement state.
 
+## Subcategories in results
+
+The mixed-land results table and `main_categories.csv` include `available_subcategories` beside each main category's pixel count and percentage. These are the configured hierarchy, not subtype predictions or subtype area shares. The Single-tile classification tab reports the trained EuroSAT subtype probabilities with their parent categories. Its ten classes do not include Bare ground; the segmentation model does not distinguish Desert from exposed soil/sand/rock.
+
+## Water contrast refinement
+
+For bare/crop confusion, `python landuse.py surface-refine --parent SIX_CATEGORY_CHECKPOINT.pt --epochs 1 --batch 8` adds all OEM bare-positive training tiles with three augmented draws each, preserving water positives, crop negatives, general and weak replay. It requires an OEM bare IoU gain of 0.01, limits both directions of bare/crop confusion, and retains water precision, recall and F1 within 0.01. Each source's supported mean IoU and individual category IoUs must also remain within tolerance. Original source masks remain unchanged; dry cultivated fields are never relabeled bare just because of their color. Reports use the separate `surface_refine_*` prefix.
+
+`python landuse.py water-refine --parent SIX_CATEGORY_CHECKPOINT.pt --epochs 2 --batch 8` selects real water-positive tiles and crop negatives separately from OEM and GID training folds, plus general dense and weak-scene replay. It applies paired rotations with ignored mask corners, stronger RGB augmentation and a 1.6 water loss weight. Validation requires water recall and F1 gains, limits water precision and other-category regressions, and limits cropland false-water growth. Failed candidates retain the parent weights. This command records `water_refine_report.json`, history and a snapshot; it does not auto-deploy and does not support resume. User examples remain held-out diagnostics, never training references.
+
 ## Calibration and small-upload robustness
 
 `python landuse.py calibrate --parent CHECKPOINT_FILENAME` recomputes normalization statistics from 384 training images, equally split between GID and OpenEarthMap. It disables random augmentation, excludes the pinned retention scene and evaluation folds, checks protected image hashes, and selects the correction using existing retention validation. It records before/after results and the exact calibration sample IDs. This is a forward-only calibration operation, not additional training. `--calibration-images` accepts another even count. Inspect category results before selecting the resulting experimental checkpoint.

@@ -480,6 +480,16 @@ class ResolutionRobustnessTests(unittest.TestCase):
 
 
 class FiveCategoryReportingTests(unittest.TestCase):
+    def test_parent_shares_include_catalogue_without_fabricated_subtype_shares(self):
+        rows=t.grouped_cover([{'land_type':'Water','pixels':30}, {'land_type':'Agriculture','pixels':50},
+                              {'land_type':'Bare ground','pixels':20}])
+        indexed={row['category']:row for row in rows}
+        self.assertEqual(indexed['Water']['available_subcategories'],'River, SeaLake')
+        self.assertEqual(indexed['Bare ground']['available_subcategories'],'Desert, Exposed soil / sand / rock')
+        self.assertEqual(indexed['Agriculture']['percentage'],50.)
+        self.assertEqual(sum(row['pixels'] for row in rows),100)
+        self.assertFalse(any('subtype_percentage' in row for row in rows))
+
     def test_residual_pixels_are_not_renormalized_into_requested_categories(self):
         mask=np.array([[0,5,1,5]],dtype='uint8')
         accepted=np.ones(mask.shape,dtype=bool)
@@ -491,3 +501,69 @@ class FiveCategoryReportingTests(unittest.TestCase):
         self.assertEqual((shares['Agriculture'],shares['Water'],shares['Uncertain']),(25.,25.,50.))
         self.assertEqual(sum(counts.values()),mask.size)
         self.assertTrue(accepted.all())
+
+
+class WaterRefinementTests(unittest.TestCase):
+    def test_surface_replay_increases_bare_exposure_without_relabeling_fields(self):
+        rows=[]
+        for source in ['oem','gid']:
+            for label in ([6,7,1] if source=='oem' else [1,0]):
+                counts=[0]*9;counts[label]=512*512
+                rows.append({'source':source,'counts':counts,'fold':'train'})
+        before=[dict(row,counts=list(row['counts'])) for row in rows]
+        chosen,counts=landuse.select_surface_replay(rows)
+        self.assertEqual(counts['bare_unique'],1)
+        self.assertEqual(chosen.count(2),3)
+        self.assertEqual(rows,before)
+        self.assertEqual(counts['unique_images'],5)
+
+    def test_surface_selection_requires_bare_gain_and_retains_water(self):
+        import copy
+        source={'confusion':(np.eye(6)*100).tolist(),'per_class_iou':[.8]*6}
+        baseline={'water':{'recall':.7,'precision':.9,'f1':.78,'crop_as_water_rate':.01},
+                  'oem':copy.deepcopy(source),'gid':copy.deepcopy(source),'scene_dominant_accuracy':.8}
+        candidate=copy.deepcopy(baseline)
+        self.assertFalse(landuse.surface_retained_and_improved(baseline,candidate))
+        candidate['oem']['per_class_iou'][5]=.82
+        self.assertTrue(landuse.surface_retained_and_improved(baseline,candidate))
+        candidate['water']['recall']=.68
+        self.assertFalse(landuse.surface_retained_and_improved(baseline,candidate))
+        candidate['water']['recall']=.7
+        candidate['oem']['confusion'][0][5]=4
+        self.assertFalse(landuse.surface_retained_and_improved(baseline,candidate))
+
+    def test_replay_is_unique_and_excludes_evaluation_folds(self):
+        rows=[]
+        for source in ['oem','gid']:
+            water,crop=(6,7) if source=='oem' else (1,0)
+            for target in [water,crop]:
+                counts=[0]*9;counts[target]=512*512
+                rows.append({'source':source,'counts':counts,'fold':'train'})
+        chosen,counts=landuse.select_water_replay(rows,per_group=1,general=2)
+        self.assertEqual(len(chosen),4)
+        self.assertEqual(len(set(chosen)),4)
+        self.assertEqual(counts['oem_water'],1)
+        self.assertEqual(counts['gid_crop_negative'],1)
+        with self.assertRaises(ValueError):
+            landuse.select_water_replay(rows+[dict(rows[0],fold='val')])
+
+    def test_water_precision_recall_and_crop_false_positive_rate(self):
+        cm=np.eye(6)*100;cm[0,1]=10;cm[1,0]=20
+        stats=landuse.water_statistics({'confusion':cm.tolist(),'per_class_iou':[.7]*6})
+        self.assertAlmostEqual(stats['precision'],100/110)
+        self.assertAlmostEqual(stats['recall'],100/120)
+        self.assertAlmostEqual(stats['crop_as_water_rate'],10/110)
+
+    def test_gate_rejects_water_bias_that_converts_fields(self):
+        import copy
+        source={'confusion':(np.eye(6)*100).tolist(),'per_class_iou':[.8]*6}
+        baseline={'water':{'recall':.7,'precision':.9,'f1':.78,'crop_as_water_rate':.01},
+                  'oem':source,'gid':source,'scene_dominant_accuracy':.8}
+        candidate=copy.deepcopy(baseline)
+        candidate['water'].update(recall=.8,f1=.84)
+        self.assertTrue(landuse.water_retained_and_improved(baseline,candidate))
+        candidate['water']['crop_as_water_rate']=.03
+        self.assertFalse(landuse.water_retained_and_improved(baseline,candidate))
+        candidate['water']['crop_as_water_rate']=.01
+        candidate['oem']['per_class_iou'][4]=.7
+        self.assertFalse(landuse.water_retained_and_improved(baseline,candidate))
