@@ -142,7 +142,9 @@ with t1:
                                                                result['conf'], threshold, alpha)
                     values = percentages(result['mask'], result['meta']['class_codes'], valid, result['meta'].get('taxonomy'))
                     st.subheader('Main land categories')
-                    st.dataframe(pd.DataFrame(grouped_cover(values)), hide_index=True, width='stretch')
+                    st.dataframe(pd.DataFrame(grouped_cover(values)), hide_index=True, width='stretch',
+                                 column_config={'category':'Category', 'percentage':'Image share (%)',
+                                                'available_subcategories':'Available subcategories'})
                     st.caption('Available subcategories lists the types within each category, not predicted subtypes. Percentages apply to the main category only. Use Single-tile classification for subtype predictions on an image showing one main land type.')
                     if result['meta'].get('taxonomy') == 'six-land-groups-v1':
                         st.caption('Bare ground covers exposed soil, sand and rock, including desert surfaces. The model reports the parent category; it does not separate Desert from exposed soil/sand/rock.')
