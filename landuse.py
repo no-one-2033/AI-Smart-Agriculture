@@ -1149,13 +1149,13 @@ def bare_scene_fit(parent_filename,epochs=2,batch=8,focus_water=False,focus_surf
     baseline=measure();best=baseline;best_epoch=0
     best_state={k:v.detach().cpu().clone() for k,v in model.state_dict().items()}
     model.freeze_batch_norm=True
-    weights=[1.,1.6,1.,1.,1.,1.5] if focus_surface else [1.,1.6,1.,1.,1.,1.] if focus_water else None
+    weights=[1.,1.,1.,1.,1.,1.] if focus_surface else [1.,1.6,1.,1.,1.,1.] if focus_water else None
     criterion=SceneAndPixelLoss(weights, .15 if focus_water else .35).to(device);optimizer=torch.optim.AdamW(model.parameters(),lr=1e-5,weight_decay=1e-4)
-    scaler=t.new_scaler(device.type=='cuda');history=[]
+    scaler=t.new_scaler(device.type=='cuda');history=[];validation_history=[]
     print(prefix.upper()+'_BASELINE',json.dumps(baseline),'training',len(training),flush=True)
     for epoch in range(epochs):
         loss=t.train_epoch(model,loader(training,True),optimizer,device,scaler,criterion,seg=True)
-        score=measure()
+        score=measure();validation_history.append(score)
         retained=all(score['oem']['per_class_iou'][i]>=baseline['oem']['per_class_iou'][i]-.03 for i in [4,5]) and all(
             score[source]['mean_iou']>=baseline[source]['mean_iou']-.02 for source in ['oem','gid'])
         if focus_water:retained=water_retained_and_improved(baseline,score)
@@ -1182,11 +1182,11 @@ def bare_scene_fit(parent_filename,epochs=2,batch=8,focus_water=False,focus_surf
     if focus_water:updated['training_config']['selection_rule']='Water recall +0.02, F1 +0.01; precision drop <=0.015; crop false-water increase <=0.005; other-class and scene retention'
     if focus_surface:
         updated['training_config'].update(stage='bare-crop-water contrast refinement',
-            supervision='Original dense masks; water CE 1.6, bare CE 1.5; bare tiles drawn three times with fresh augmentation; weak replay 0.15',
+            supervision='Original dense masks, equal CE weights; bare tiles drawn three times with fresh augmentation; water/crop replay; weak replay 0.15',
             selection_rule='OEM bare IoU +0.01; bare/crop confusion increase <=0.005 each way; water precision/recall/F1 drop <=0.01; source/class/scene retention')
     path=t.record_checkpoint('segmentation',model,updated,best['selection_score'],deploy=False)
     result={'checkpoint':path.name,'parent':parent_filename,'meta':updated,'baseline_validation':baseline,'best_validation':best,
-            'heldout':test,'heldout_stress':stress,'history':history,'scene_split_sizes':[len(weak_train),len(weak_val)],
+            'heldout':test,'heldout_stress':stress,'history':history,'validation_history':validation_history,'scene_split_sizes':[len(weak_train),len(weak_val)],
             'limitations':'Scene labels are not pixel references. Source scene split has unverified geographic independence. Challenge captures remain excluded.'}
     report=t.RESULTS/(prefix+'_report.json');report.write_text(json.dumps(result,indent=2))
     registry=registry_io.read_registry();entry=registry['segmentation'][-1]
@@ -1195,6 +1195,7 @@ def bare_scene_fit(parent_filename,epochs=2,batch=8,focus_water=False,focus_surf
     mlflow=t.configure_tracking('segmentation')
     with mlflow.start_run(run_name='surface_contrast_refinement' if focus_surface else 'water_contrast_refinement' if focus_water else 'bare_ground_weak_scene_refinement'):
         mlflow.log_params(updated['training_config']);mlflow.log_metrics({'comparison_miou':test['mean_iou'],'stress_miou':stress['mean_iou'],'scene_validation_accuracy':best['scene_dominant_accuracy']})
+        if focus_water:mlflow.log_metrics({'water_'+key:value for key,value in best['water'].items()})
         mlflow.log_artifact(str(path),'model');mlflow.log_artifact(str(report),'evaluation')
     print(prefix.upper()+'_TRAINING_COMPLETE',path.name,flush=True)
 
