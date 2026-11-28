@@ -17,37 +17,77 @@ from train import ROOT, MODELS, RESULTS, ESA, HIERARCHY, SEGMENTATION_HIERARCHY,
 
 st.set_page_config(page_title='Smart Agriculture | Satellite Analysis', page_icon='🛰️', layout='wide')
 st.markdown('''<style>
-.block-container {padding-top: 4.5rem; max-width: 1180px; padding-bottom: 3rem}
-.agri-hero {background:linear-gradient(115deg,#183b2b,#2b5940); border-radius:22px;
- padding:30px 34px; margin:0 0 22px; color:#fff; position:relative; overflow:hidden}
-.agri-hero:after {content:""; position:absolute; right:-40px; top:-85px; width:310px;
- height:310px; border:1px solid #ffffff20; border-radius:50%; box-shadow:0 0 0 42px #ffffff06,0 0 0 84px #ffffff04; pointer-events:none}
-.agri-hero .eyebrow {font-size:11px; letter-spacing:2.4px; color:#c2dfac; font-weight:700}
-.agri-hero h1 {color:#fff; font-size:clamp(28px,4vw,42px); letter-spacing:-1.2px; margin:8px 0; padding:0}
-.agri-hero p {color:#d7e5d9; margin:0; max-width:660px; line-height:1.6}
-.land-legend {display:flex; flex-wrap:wrap; gap:10px 18px; margin:8px 0 18px; font-size:13px}
-.land-legend span {display:inline-flex; align-items:center; gap:7px}
-.land-legend i {width:9px; height:9px; border-radius:50%; display:inline-block}
-.category-grid {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px}
-.category-card {padding:15px; border:1px solid #dbe3d8; border-left:4px solid var(--land-color);
- border-radius:12px; background:var(--secondary-background-color)}
-.category-card strong {display:block; margin-bottom:6px}
-.category-card small {opacity:.75; line-height:1.6}
-[data-testid="stMetric"] {padding:18px 20px; border:1px solid #93a68a40; border-radius:14px;
- background:var(--secondary-background-color)}
-[data-testid="stMetricValue"] {font-weight:750; font-size:1.8rem}
-[data-testid="stFileUploaderDropzone"] {border:1px dashed #71916c; border-radius:16px; padding:22px}
-.stButton button[kind="primary"] {border-radius:10px; min-height:46px; font-weight:650}
-[data-baseweb="tab-list"] {gap:20px; margin-bottom:12px}
-[data-baseweb="tab"] {padding:12px 4px}
-[data-testid="stExpander"] {border-radius:12px}
-@media(max-width:640px) {.agri-hero {padding:24px}.category-grid {grid-template-columns:1fr}
- [data-baseweb="tab-list"] {gap:6px} [data-baseweb="tab"] {font-size:12px}}
+@font-face {font-family:AgriDisplay;src:url("app/static/Caprasimo.ttf") format("truetype");font-display:swap;font-weight:400}
+@font-face {font-family:AgriBody;src:url("app/static/Quicksand.ttf") format("truetype");font-display:swap;font-weight:400 700}
+.block-container {padding-top:4.2rem;max-width:1280px;padding-bottom:3rem}
+.stApp {background:#f3ecd2}
+[data-testid="stHeader"] {background:#f3ecd2}
+body,p,label,input,button,[data-testid="stCaptionContainer"] {font-family:AgriBody,Arial,sans-serif}
+h1,h2,h3 {font-family:AgriDisplay,Georgia,serif!important;font-weight:400!important;letter-spacing:-.7px}
+.agri-nav {display:flex;justify-content:space-between;align-items:center;gap:16px;padding:0 4px 28px}
+.agri-brand {font-family:AgriDisplay,Georgia,serif;font-size:25px;color:#181818;line-height:1.15}
+.agri-brand b {color:#dc7340;font-size:34px;vertical-align:middle;margin-right:8px}
+.agri-nav a {font-family:AgriBody,sans-serif;background:#ef91af;color:#181818;text-decoration:none;
+ border:2px solid #181818;border-radius:99px;padding:12px 22px;box-shadow:3px 3px 0 #181818;font-weight:700;font-size:14px;white-space:nowrap}
+.agri-nav a:hover {transform:translate(-1px,-1px);box-shadow:4px 4px 0 #181818;color:#181818}
+.agri-hero {position:relative;text-align:center;overflow:hidden;padding:48px 25px 58px;margin:0 0 26px;isolation:isolate}
+.agri-hero .eyebrow {font-family:AgriBody,sans-serif;position:relative;z-index:1;font-size:12px;letter-spacing:1.8px;font-weight:700;margin-bottom:21px;color:#181818}
+.agri-hero h1 {position:relative;z-index:1;font-size:clamp(46px,6.2vw,80px);line-height:1.03;letter-spacing:-2px;
+ color:#191719;margin:0;padding:0;-webkit-text-stroke:9px #fffefb;paint-order:stroke fill;
+ filter:drop-shadow(1px 1px 0 #181818) drop-shadow(-1px -1px 0 #181818) drop-shadow(3px 5px 0 #18181830)}
+.agri-sticker {display:inline-block;position:relative;z-index:1;font-family:AgriDisplay,Georgia,serif;
+ font-size:clamp(20px,3vw,32px);color:#181818;background:#f6a51b;padding:8px 20px;margin-top:22px;
+ border:2px solid #181818;border-radius:5px;transform:rotate(-3deg);box-shadow:4px 5px 0 #18181830}
+.agri-hero p {position:relative;z-index:1;font-family:AgriBody,sans-serif;font-size:15px;line-height:1.6;
+ max-width:490px;margin:28px auto 0;color:#292329}
+.rainbow {position:absolute;width:170px;height:245px;border:2px solid #191719;
+ border-radius:115px 115px 0 0;background:#f3ecd2;box-shadow:0 0 0 24px #f6a51b,0 0 0 26px #191719,
+ 0 0 0 50px #f3c525,0 0 0 52px #191719,0 0 0 76px #ef91af,0 0 0 78px #191719;z-index:0}
+.rainbow-left {left:-180px;bottom:-155px;transform:rotate(25deg)}
+.rainbow-right {right:-165px;top:-185px;transform:rotate(180deg)}
+.land-legend {display:flex;flex-wrap:wrap;justify-content:center;gap:10px;margin:0 0 30px}
+.land-legend span {display:inline-flex;align-items:center;gap:7px;font-family:AgriBody,sans-serif;font-size:12px;
+ font-weight:700;background:#fffefb;border:1.5px solid #242024;border-radius:99px;padding:7px 13px}
+.land-legend i {width:9px;height:9px;border-radius:50%;display:inline-block;border:1px solid #18181840}
+[role="tablist"] {gap:12px;margin-bottom:20px;border:0;flex-wrap:wrap;overflow:visible}
+[role="tab"] {background:#fffefb;border:2px solid #201b20;border-radius:99px;padding:10px 18px;
+ height:auto;font-family:AgriBody,sans-serif;font-weight:700;box-shadow:2px 3px 0 #201b20;color:#201b20}
+[role="tab"][aria-selected="true"] {background:#ef91af;color:#181818}
+[data-baseweb="tab-highlight"],[data-baseweb="tab-border"] {display:none}
+[data-testid="stFileUploaderDropzone"] {background:#fffefb;border:2px dashed #292329;border-radius:20px;padding:26px}
+[data-testid="stExpander"] {border:1.5px solid #292329;border-radius:16px;background:#fffefb;box-shadow:2px 3px 0 #29232915}
+.stButton button[kind="primary"] {background:#ef91af;color:#181818;border:2px solid #181818;
+ border-radius:99px;min-height:46px;box-shadow:3px 4px 0 #181818;font-family:AgriBody,sans-serif;font-weight:700}
+.stButton button[kind="primary"]:hover {background:#f5abc3;color:#181818;border-color:#181818;transform:translateY(-1px)}
+[data-testid="stDownloadButton"] button {border:1.5px solid #292329;border-radius:12px;font-family:AgriBody,sans-serif;font-weight:700}
+[data-testid="stMetric"] {padding:20px;border:2px solid #292329;border-radius:18px;background:#f8d78b;box-shadow:3px 4px 0 #292329}
+[data-testid="stColumn"]:nth-child(2) [data-testid="stMetric"] {background:#f1b5cb}
+[data-testid="stColumn"]:nth-child(3) [data-testid="stMetric"] {background:#c6d9b1}
+[data-testid="stMetricValue"] {font-family:AgriDisplay,Georgia,serif;font-weight:400;font-size:1.75rem}
+[data-testid="stImage"] img {border:2px solid #292329;border-radius:16px}
+.category-grid {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;padding-bottom:4px}
+.category-card {padding:18px;border:1.5px solid #292329;border-radius:18px;background:#f8d78b;box-shadow:3px 3px 0 #292329}
+.category-card:nth-child(2n) {background:#f1b5cb}.category-card:nth-child(3n) {background:#c6d9b1}
+.category-card strong {display:block;font-family:AgriDisplay,Georgia,serif;font-size:20px;font-weight:400;margin-bottom:7px}
+.category-card small {font-family:AgriBody,sans-serif;line-height:1.6;color:#292329}
+@media(max-width:640px) {.block-container {padding-left:18px;padding-right:18px}.agri-nav {padding-bottom:12px}
+ .agri-brand {font-size:19px}.agri-brand b {font-size:25px}.agri-nav a {font-size:11px;padding:9px 12px}
+ .agri-hero {padding:36px 10px 42px}.agri-hero h1 {font-size:47px;-webkit-text-stroke:6px #fffefb}
+ .agri-hero .eyebrow {font-size:10px;letter-spacing:1px}.rainbow {opacity:.65}.rainbow-left {left:-220px}.rainbow-right {right:-220px}
+ .category-grid {grid-template-columns:1fr}.land-legend {gap:6px}.land-legend span {font-size:10px;padding:6px 9px}
+ [role="tablist"] {gap:7px}[role="tab"] {font-size:11px;padding:9px 11px}}
+@media(prefers-reduced-motion:reduce) {*,*:before,*:after {scroll-behavior:auto!important;transition:none!important}}
 </style>
+<nav class="agri-nav" aria-label="Workspace navigation">
+ <div class="agri-brand"><b aria-hidden="true">✳</b>smart agriculture</div>
+ <a href="#analysis-workspace">Explore your image ↗</a>
+</nav>
 <section class="agri-hero">
- <div class="eyebrow">SATELLITE LAND ANALYSIS</div>
- <h1>Smart Agriculture</h1>
- <p>Explore your landscape. Turn satellite imagery into a color map and a clear breakdown of land cover.</p>
+ <div class="rainbow rainbow-left" aria-hidden="true"></div><div class="rainbow rainbow-right" aria-hidden="true"></div>
+ <div class="eyebrow">SATELLITE IMAGERY. A NEW PERSPECTIVE.</div>
+ <h1>A fresh view<br>of your land.</h1>
+ <div class="agri-sticker">Explore. Map. Understand.</div>
+ <p>From the big picture to the little details.<br>Explore the land cover in your satellite images.</p>
 </section>''', unsafe_allow_html=True)
 LAND_COLORS = {'Agriculture':'#C2A233','Water':'#337FD3','Urban':'#D54E58',
                'Roads':'#F28C28','Trees':'#247B39','Bare ground':'#B8A78A'}
@@ -115,6 +155,7 @@ def log_event(data):
 
 seg_options = available('segmentation')
 cls_options = available('classification')
+st.markdown('<div id="analysis-workspace"></div>', unsafe_allow_html=True)
 t1, t2, t3 = st.tabs(['Mixed-land map', 'Single-tile classification', 'Models & monitoring'])
 
 with t1:
@@ -206,7 +247,7 @@ with t1:
                     chart.update_layout(showlegend=False, height=320, xaxis_title='Image share', yaxis_title=None,
                                         xaxis_ticksuffix='%', yaxis_autorange='reversed',
                                         margin=dict(l=0,r=20,t=10,b=10), paper_bgcolor='rgba(0,0,0,0)',
-                                        plot_bgcolor='rgba(0,0,0,0)', font_color='#21372B')
+                                        plot_bgcolor='rgba(0,0,0,0)', font_color='#292329')
                     st.plotly_chart(chart, width='stretch')
                     if gsd > 0:
                         original_pixels = original_size[0] * original_size[1]
