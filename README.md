@@ -179,6 +179,12 @@ The pinned `data/gid_landuse/refinement_split.json` keeps the forest retention s
 
 Native refinement now uses conservative partial supervision for ambiguous OpenEarthMap cover. Canopy pixels allow Agriculture, Urban, Trees or Other; rangeland pixels allow Agriculture or Other. A 0.25-weight set loss penalizes incompatible predictions without inventing a single functional-use reference. Unknown reference pixels remain excluded from evaluation. This changes training only; the reporting classes and the frozen reference masks remain unchanged. Resume checkpoints record this loss protocol and reject an incompatible older refinement state.
 
+## Final dashboard presentation
+
+The dashboard uses a light green theme, collapsible analysis settings, a category legend, summary cards, image overlays before detailed tables, horizontal percentage charts and grouped exports. The model selection and weights are unchanged by this presentation update. Water and bare-ground/agriculture confusion remains a known limitation; no additional training was performed for this final UI pass.
+
+The optional `flair.py prepare` helper from the preceding data work has prepared and checksum-verified 1,280 native RGB/source-mask pairs (768 train, 256 validation, 256 test) in separate official FLAIR domains. It downloads selected ZIP members rather than full archives. Those pairs have not been used to train or deploy an updated model. No further dataset expansion is part of this wrap-up.
+
 ## Subcategories in results
 
 The mixed-land results table and `main_categories.csv` include `available_subcategories` beside each main category's pixel count and percentage. These are the configured hierarchy, not subtype predictions or subtype area shares. The Single-tile classification tab reports the trained EuroSAT subtype probabilities with their parent categories. Its ten classes do not include Bare ground; the segmentation model does not distinguish Desert from exposed soil/sand/rock.

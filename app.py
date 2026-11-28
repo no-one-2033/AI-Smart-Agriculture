@@ -17,12 +17,42 @@ from train import ROOT, MODELS, RESULTS, ESA, HIERARCHY, SEGMENTATION_HIERARCHY,
 
 st.set_page_config(page_title='Smart Agriculture | Satellite Analysis', page_icon='🛰️', layout='wide')
 st.markdown('''<style>
-.block-container {padding-top: 2rem; max-width: 1250px}
-[data-testid="stMetricValue"] {font-weight: 750}
-</style>''', unsafe_allow_html=True)
-st.title('Smart Agriculture')
-st.caption('Satellite land-cover classification, mixed-land segmentation, and local model monitoring')
-st.caption('Categories: ' + ' | '.join(f'{key}: {", ".join(value)}' for key, value in SEGMENTATION_HIERARCHY.items()))
+.block-container {padding-top: 4.5rem; max-width: 1180px; padding-bottom: 3rem}
+.agri-hero {background:linear-gradient(115deg,#183b2b,#2b5940); border-radius:22px;
+ padding:30px 34px; margin:0 0 22px; color:#fff; position:relative; overflow:hidden}
+.agri-hero:after {content:""; position:absolute; right:-40px; top:-85px; width:310px;
+ height:310px; border:1px solid #ffffff20; border-radius:50%; box-shadow:0 0 0 42px #ffffff06,0 0 0 84px #ffffff04; pointer-events:none}
+.agri-hero .eyebrow {font-size:11px; letter-spacing:2.4px; color:#c2dfac; font-weight:700}
+.agri-hero h1 {color:#fff; font-size:clamp(28px,4vw,42px); letter-spacing:-1.2px; margin:8px 0; padding:0}
+.agri-hero p {color:#d7e5d9; margin:0; max-width:660px; line-height:1.6}
+.land-legend {display:flex; flex-wrap:wrap; gap:10px 18px; margin:8px 0 18px; font-size:13px}
+.land-legend span {display:inline-flex; align-items:center; gap:7px}
+.land-legend i {width:9px; height:9px; border-radius:50%; display:inline-block}
+.category-grid {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px}
+.category-card {padding:15px; border:1px solid #dbe3d8; border-left:4px solid var(--land-color);
+ border-radius:12px; background:var(--secondary-background-color)}
+.category-card strong {display:block; margin-bottom:6px}
+.category-card small {opacity:.75; line-height:1.6}
+[data-testid="stMetric"] {padding:18px 20px; border:1px solid #93a68a40; border-radius:14px;
+ background:var(--secondary-background-color)}
+[data-testid="stMetricValue"] {font-weight:750; font-size:1.8rem}
+[data-testid="stFileUploaderDropzone"] {border:1px dashed #71916c; border-radius:16px; padding:22px}
+.stButton button[kind="primary"] {border-radius:10px; min-height:46px; font-weight:650}
+[data-baseweb="tab-list"] {gap:20px; margin-bottom:12px}
+[data-baseweb="tab"] {padding:12px 4px}
+[data-testid="stExpander"] {border-radius:12px}
+@media(max-width:640px) {.agri-hero {padding:24px}.category-grid {grid-template-columns:1fr}
+ [data-baseweb="tab-list"] {gap:6px} [data-baseweb="tab"] {font-size:12px}}
+</style>
+<section class="agri-hero">
+ <div class="eyebrow">SATELLITE LAND ANALYSIS</div>
+ <h1>Smart Agriculture</h1>
+ <p>Explore your landscape. Turn satellite imagery into a color map and a clear breakdown of land cover.</p>
+</section>''', unsafe_allow_html=True)
+LAND_COLORS = {'Agriculture':'#C2A233','Water':'#337FD3','Urban':'#D54E58',
+               'Roads':'#F28C28','Trees':'#247B39','Bare ground':'#B8A78A'}
+st.markdown('<div class="land-legend">' + ''.join(
+    f'<span><i style="background:{color}"></i>{name}</span>' for name,color in LAND_COLORS.items()) + '</div>', unsafe_allow_html=True)
 
 
 def available(kind):
@@ -57,7 +87,7 @@ def get_model(entry):
     dev = 'cuda' if torch.cuda.is_available() else 'cpu'
     model, meta = load_model(str(path), path.stat().st_mtime, dev)
     if meta['task'] == 'segmentation':
-        model.inference_tile = int(meta.get('inference_tile', 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1') else 256))
+        model.inference_tile = int(meta.get('inference_tile', 512 if meta.get('taxonomy') in ('openearthmap-v1', 'hierarchical-landuse-v1', 'five-land-groups-v1', 'six-land-groups-v1') else 256))
     if meta.get('quick_run'):
         st.warning('This is a small-sample training demonstration. Its predictions are not validated for practical use.')
     return model, meta, torch.device(dev)
@@ -88,28 +118,30 @@ cls_options = available('classification')
 t1, t2, t3 = st.tabs(['Mixed-land map', 'Single-tile classification', 'Models & monitoring'])
 
 with t1:
-    st.subheader('Analyze land types in one image')
-    st.caption('The model analyzes overlapping sections using its validated input size. Percentages are estimated image-pixel shares, not surveyed land area.')
+    st.subheader('Map your landscape')
+    st.caption('Upload an image, analyze its land cover, then explore and download the results. This is an experimental model; water, dry fields and bare ground can still be confused.')
     if not seg_options:
         st.error('No trained segmentation model found. Run `python train.py --task segmentation` first.')
     else:
-        entry = st.selectbox('Segmentation model version', seg_options,
-                             format_func=segmentation_label)
-        st.caption('Validation scores from different datasets are not directly comparable.')
-        if entry.get('quality_status') == 'experimental':
-            st.caption('Independent acceptance review is pending. Reduced-detail scores use downsampled benchmark images, not this upload.')
+        with st.expander('Analysis settings', expanded=False):
+            entry = st.selectbox('Segmentation model version', seg_options, format_func=segmentation_label)
+            st.caption('Validation scores from different datasets are not directly comparable.')
+            closed_set = entry.get('taxonomy') in ('five-land-groups-v1', 'six-land-groups-v1')
+            alpha = st.slider('Overlay opacity', 0.1, 1.0, 0.58, 0.05)
+            threshold = st.slider('Minimum pixel confidence', 0.0, 0.95, 0.0 if closed_set else 0.40, 0.05,
+                                  key='pixel_confidence_' + entry['file'])
+            st.caption('At zero confidence threshold, every pixel receives a category. Raising it leaves low-confidence pixels unassigned.')
+            gsd = st.number_input('Original image ground resolution (metres/pixel; 0 = unknown)',
+                                  min_value=0.0, max_value=10000.0, value=0.0, step=0.5)
+            st.caption('Leave ground resolution at zero unless you know it. Hectare estimates require this value.')
         uploader = st.file_uploader('Upload satellite imagery', type=['png', 'jpg', 'jpeg', 'tif', 'tiff', 'bmp'], key='seg_upload')
-        alpha = st.slider('Overlay opacity', 0.1, 1.0, 0.58, 0.05)
-        closed_set = entry.get('taxonomy') in ('five-land-groups-v1', 'six-land-groups-v1')
-        threshold = st.slider('Minimum pixel confidence', 0.0, 0.95, 0.0 if closed_set else 0.40, 0.05,
-                              key='pixel_confidence_' + entry['file'])
-        if closed_set:
-            headings = 'Agriculture, Water, Urban, Roads, Trees and Bare ground' if entry.get('taxonomy') == 'six-land-groups-v1' else 'Agriculture, Water, Urban, Roads and Trees'
-            st.caption('Assigns every pixel to ' + headings + '. Raise the confidence threshold only if you want low-confidence pixels left unassigned.')
-            if entry.get('taxonomy') == 'six-land-groups-v1':
-                st.caption('The map reports Bare ground as one category; it does not distinguish Desert from exposed soil, sand or rock.')
-        gsd = st.number_input('Original image ground resolution (metres/pixel; 0 = unknown)',
-                              min_value=0.0, max_value=10000.0, value=0.0, step=0.5)
+        with st.expander('Land categories & subcategories', expanded=False):
+            st.markdown('<div class="category-grid">' + ''.join(
+                f'<div class="category-card" style="--land-color:{LAND_COLORS[name]}"><strong>{name}</strong><small>{" · ".join(children)}</small></div>'
+                for name,children in SEGMENTATION_HIERARCHY.items()) + '</div>', unsafe_allow_html=True)
+            st.caption('Subcategory names describe the hierarchy. The mixed-land model predicts parent categories; the single-tile classifier predicts its trained subtypes.')
+        if uploader is None:
+            st.info('Start with a clear satellite or aerial image. Your image is processed on this computer.')
         if uploader is not None:
             try:
                 image = ImageOps.exif_transpose(Image.open(io.BytesIO(uploader.getvalue()))).convert('RGB')
@@ -141,32 +173,41 @@ with t1:
                     overlay, color_mask, valid = render_overlay(source, result['mask'], result['meta']['class_codes'],
                                                                result['conf'], threshold, alpha)
                     values = percentages(result['mask'], result['meta']['class_codes'], valid, result['meta'].get('taxonomy'))
-                    st.subheader('Main land categories')
-                    st.dataframe(pd.DataFrame(grouped_cover(values)), hide_index=True, width='stretch',
-                                 column_config={'category':'Category', 'percentage':'Image share (%)',
-                                                'available_subcategories':'Available subcategories'})
-                    st.caption('Available subcategories lists the types within each category, not predicted subtypes. Percentages apply to the main category only. Use Single-tile classification for subtype predictions on an image showing one main land type.')
-                    if result['meta'].get('taxonomy') == 'six-land-groups-v1':
-                        st.caption('Bare ground covers exposed soil, sand and rock, including desert surfaces. The model reports the parent category; it does not separate Desert from exposed soil/sand/rock.')
-                    if result['meta'].get('taxonomy') in ('hierarchical-landuse-v1', 'five-land-groups-v1', 'six-land-groups-v1'):
-                        st.caption('Agriculture follows your grouping and includes herbaceous cover as well as crop/garden land. It is not all cultivated acreage.')
-                        st.caption('Tree cover alone does not distinguish forest from orchard use. Image scale and sensor differences can still cause errors.')
-                    if 110 not in result['meta']['class_codes']:
-                        st.warning('This older model has no road label. Its output cannot identify roads.')
-                    a, b = st.columns(2)
-                    with a:
-                        st.image(overlay, caption='Color overlay', width='stretch')
-                    with b:
-                        st.image(color_mask, caption='Predicted land-type mask', width='stretch')
+                    st.subheader('Analysis results')
                     major = next((v for v in values if v['land_type'] != 'Uncertain' and v['pixels'] > 0), None)
                     crop = sum(v['percentage'] for v in values if v['land_type'] in ('Cropland', 'Agriculture land', 'Agriculture'))
                     c1, c2, c3 = st.columns(3)
                     c1.metric('Largest land type', major['land_type'] if major else 'Unknown')
                     c2.metric('Agriculture pixels', f'{crop:.2f}%')
                     c3.metric('Analysis time', f"{result['duration']} s")
-                    st.plotly_chart(px.bar(pd.DataFrame(values), x='land_type', y='percentage',
-                                           color='land_type', color_discrete_map={r['land_type']: r['color'] for r in values},
-                                           text='percentage'), width='stretch')
+                    a, b = st.columns(2)
+                    with a:
+                        st.image(overlay, caption='Color overlay', width='stretch')
+                    with b:
+                        st.image(color_mask, caption='Predicted land-type mask', width='stretch')
+                    st.subheader('Main land categories')
+                    st.dataframe(pd.DataFrame(grouped_cover(values)), hide_index=True, width='stretch',
+                                 column_config={'category':'Category', 'percentage':'Image share (%)',
+                                                'available_subcategories':'Available subcategories'})
+                    st.caption('Available subcategories lists the types within each category, not predicted subtypes. Percentages apply to the main category only. Use Single-tile classification for subtype predictions on an image showing one main land type.')
+                    with st.expander('How to read this result'):
+                        if result['meta'].get('taxonomy') == 'six-land-groups-v1':
+                            st.caption('Bare ground covers exposed soil, sand and rock, including desert surfaces. The model reports the parent category; it does not separate Desert from exposed soil/sand/rock.')
+                        if result['meta'].get('taxonomy') in ('hierarchical-landuse-v1', 'five-land-groups-v1', 'six-land-groups-v1'):
+                            st.caption('Agriculture follows your grouping and includes herbaceous cover as well as crop/garden land. It is not all cultivated acreage.')
+                            st.caption('Tree cover alone does not distinguish forest from orchard use. Image scale and sensor differences can still cause errors.')
+                        if 110 not in result['meta']['class_codes']:
+                            st.warning('This older model has no road label. Its output cannot identify roads.')
+                    chart = px.bar(pd.DataFrame([r for r in values if r['pixels'] > 0]), y='land_type', x='percentage',
+                                   orientation='h', color='land_type',
+                                   color_discrete_map={r['land_type']: r['color'] for r in values}, text='percentage')
+                    chart.update_traces(texttemplate='%{x:.1f}%', textposition='auto',
+                                        hovertemplate='%{y}: %{x:.2f}%<extra></extra>')
+                    chart.update_layout(showlegend=False, height=320, xaxis_title='Image share', yaxis_title=None,
+                                        xaxis_ticksuffix='%', yaxis_autorange='reversed',
+                                        margin=dict(l=0,r=20,t=10,b=10), paper_bgcolor='rgba(0,0,0,0)',
+                                        plot_bgcolor='rgba(0,0,0,0)', font_color='#21372B')
+                    st.plotly_chart(chart, width='stretch')
                     if gsd > 0:
                         original_pixels = original_size[0] * original_size[1]
                         hectare_total = original_pixels * (gsd ** 2) / 10000
@@ -175,11 +216,14 @@ with t1:
                         st.dataframe(pd.DataFrame(area_rows), hide_index=True, width='stretch')
                     else:
                         st.dataframe(pd.DataFrame(values), hide_index=True, width='stretch')
-                    st.download_button('Download colored overlay', to_png(overlay), 'land_overlay.png', 'image/png')
-                    st.download_button('Download analyzed image', to_png(source), 'analyzed_image.png', 'image/png')
-                    st.download_button('Download predicted mask', to_png(color_mask), 'land_mask.png', 'image/png')
-                    st.download_button('Download main category percentages', pd.DataFrame(grouped_cover(values)).to_csv(index=False).encode('utf-8-sig'), 'main_categories.csv', 'text/csv')
-                    st.download_button('Download detailed land-cover percentages', stat_csv(values), 'land_percentages.csv', 'text/csv')
+                    st.subheader('Export your analysis')
+                    exports = st.columns(3)
+                    exports[0].download_button('Download colored overlay', to_png(overlay), 'land_overlay.png', 'image/png', width='stretch')
+                    exports[1].download_button('Download predicted mask', to_png(color_mask), 'land_mask.png', 'image/png', width='stretch')
+                    exports[2].download_button('Download main category percentages', pd.DataFrame(grouped_cover(values)).to_csv(index=False).encode('utf-8-sig'), 'main_categories.csv', 'text/csv', width='stretch')
+                    with st.expander('Additional exports'):
+                        st.download_button('Download analyzed image', to_png(source), 'analyzed_image.png', 'image/png')
+                        st.download_button('Download detailed land-cover percentages', stat_csv(values), 'land_percentages.csv', 'text/csv')
                     st.info('Only land cover is predicted. A land-cover map does not establish whether soil is suitable for cultivation. Pixel shares represent area shares only when the image has uniform ground sampling resolution.')
             except Exception as exc:
                 st.error(f'Unable to analyze image: {exc}')

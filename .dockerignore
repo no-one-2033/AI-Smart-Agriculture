@@ -3,3 +3,7 @@
 !requirements-app.txt
 !app.py
 !train.py
+!.streamlit/
+!.streamlit/config.toml
+!.streamlit/
+!.streamlit/config.toml

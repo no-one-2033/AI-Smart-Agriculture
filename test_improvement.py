@@ -479,6 +479,73 @@ class ResolutionRobustnessTests(unittest.TestCase):
             self.assertFalse(torch.equal(old,model[0].weight))
 
 
+class FlairSourceTests(unittest.TestCase):
+    def test_plowed_fields_and_bare_soil_are_distinct_and_ambiguous_labels_ignored(self):
+        import flair as f
+        actual=f.labels(np.arange(20,dtype='uint8')[None,:])
+        self.assertEqual(actual[0,4],5)
+        self.assertEqual(actual[0,12],0)
+        self.assertEqual(actual[0,11],0)
+        self.assertEqual(actual[0,5],1)
+        self.assertEqual(actual[0,8],255)
+        self.assertEqual(actual[0,3],255)  # Impervious surface does not establish Roads.
+        self.assertEqual(actual[0,19],255)
+        with self.assertRaises(ValueError):f.labels(np.zeros((2,2,3),dtype='uint8'))
+
+    def test_partial_zip_members_validate_crc_and_never_extract_paths(self):
+        import flair as f
+        import io,zipfile
+        buffer=io.BytesIO()
+        with zipfile.ZipFile(buffer,'w',compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr('labels/Z1/MSK_123.tif',b'paired source mask'*100)
+        data=buffer.getvalue()
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:info=archive.infolist()[0]
+        remote=f.RemoteZip('unused',len(data))
+        remote.fetch=lambda start,length:data[start:start+length]
+        self.assertEqual(remote.member(info),b'paired source mask'*100)
+        info.CRC^=1
+        with self.assertRaises(ValueError):remote.member(info)
+
+    def test_range_reader_refuses_full_archive_response_before_reading_body(self):
+        import flair as f
+        from unittest.mock import MagicMock
+        response=MagicMock();response.status_code=200;response.headers={}
+        response.__enter__.return_value=response
+        with patch('requests.get',return_value=response),patch.object(f.time,'sleep'):
+            with self.assertRaises(ValueError):f.RemoteZip('unused',100).fetch(0,20)
+        response.raw.read.assert_not_called()
+
+    def test_geographic_folds_and_duplicate_images_are_verified(self):
+        import flair as f
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            rows=[{'id':'a','fold':'train','source_split':'train-val','domain':'D013_2020','pixel_fingerprint':'a'},
+                  {'id':'b','fold':'val','source_split':'train-val','domain':'D066_2021','pixel_fingerprint':'b'}]
+            state={'revision':f.REVISION,'policy':f.POLICY,'records':rows}
+            def write():
+                value=dict(state,fingerprint=f.digest(state));(root/'manifest.json').write_text(json.dumps(value))
+            write()
+            with patch.object(f,'ROOT',root):
+                self.assertEqual(len(f.load_manifest()['records']),2)
+                rows[1]['domain']='D013_2020';write()
+                with self.assertRaises(ValueError):f.load_manifest()
+                rows[1]['domain']='D066_2021';rows[1]['pixel_fingerprint']='a';write()
+                with self.assertRaises(ValueError):f.load_manifest()
+
+    def test_validation_preserves_native_rgb_mask_alignment(self):
+        import flair as f
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);Image.new('RGB',(512,512),'tan').save(root/'image.png')
+            mask=np.full((512,512),4,dtype='uint8');mask[:,255]=12
+            Image.fromarray(mask).save(root/'mask.png')
+            with patch.object(f,'ROOT',root),patch.object(f.random,'random',side_effect=AssertionError('No validation augmentation')):
+                image,target=f.FlairData([{'image':'image.png','mask':'mask.png'}])[0]
+            self.assertEqual(tuple(image.shape),(3,512,512))
+            self.assertTrue((target[:,255]==0).all())
+            self.assertTrue((target[:,254]==5).all())
+
+
 class FiveCategoryReportingTests(unittest.TestCase):
     def test_parent_shares_include_catalogue_without_fabricated_subtype_shares(self):
         rows=t.grouped_cover([{'land_type':'Water','pixels':30}, {'land_type':'Agriculture','pixels':50},
