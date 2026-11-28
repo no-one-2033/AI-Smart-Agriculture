@@ -181,7 +181,7 @@ Native refinement now uses conservative partial supervision for ambiguous OpenEa
 
 ## Final dashboard presentation
 
-The dashboard takes visual inspiration from Flowfest: warm cream, rounded display typography, outlined headings, pink/orange accents and curved rainbow motifs. Collapsible analysis settings, category legend, summary cards, overlays, percentage charts and grouped exports retain the analysis workflow. The bundled Caprasimo and Quicksand fonts load locally; their Open Font Licenses are included in `static/`. The model selection and weights are unchanged by this presentation update. Water and bare-ground/agriculture confusion remains a known limitation; no additional training was performed for this UI pass.
+The dashboard uses a minimal white layout with system typography and a single green accent. There is no logo, hero banner, decorative illustration or custom font loading. Upload comes first; analysis settings and category details stay collapsed. Summary cards, overlays, percentage charts and exports retain their existing behavior. The model selection and weights are unchanged by this presentation update.
 
 The optional `flair.py prepare` helper from the preceding data work has prepared and checksum-verified 1,280 native RGB/source-mask pairs (768 train, 256 validation, 256 test) in separate official FLAIR domains. It downloads selected ZIP members rather than full archives. Those pairs have not been used to train or deploy an updated model. No further dataset expansion is part of this wrap-up.
 
